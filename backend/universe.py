@@ -1,0 +1,84 @@
+"""
+F&O universe — identical to paper trader universe.py.
+LETHAL_TOP10 excluded; optional daily blocked list via data/blocked_today.txt.
+"""
+from __future__ import annotations
+import logging
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+LETHAL = {
+    'RVNL.NS', 'TATASTEEL.NS', 'MAZDOCK.NS', 'SAIL.NS', 'IRFC.NS',
+    'GODREJPROP.NS', 'HEROMOTOCO.NS', 'ABCAPITAL.NS',
+    'ADANIPOWER.NS', 'DMART.NS',
+    'HFCL.NS', 'HINDALCO.NS', 'NTPC.NS',
+    'BDL.NS', 'BHEL.NS', 'CGPOWER.NS', 'DIXON.NS', 'HINDPETRO.NS',
+    'JSWENERGY.NS', 'NBCC.NS', 'NHPC.NS', 'NIACL.NS', 'SUZLON.NS', 'VBL.NS'
+}
+
+FO_UNIVERSE_NS = [
+    'AARTIIND.NS','ABB.NS','ABCAPITAL.NS','ABFRL.NS','ACC.NS','ADANIENT.NS','ADANIENSOL.NS',
+    'ADANIGREEN.NS','ADANIPORTS.NS','ADANIPOWER.NS','ALKEM.NS','AMBER.NS',
+    'AMBUJACEM.NS','ANGELONE.NS','APLAPOLLO.NS','APOLLOHOSP.NS','ASHOKLEY.NS',
+    'ASIANPAINT.NS','ASTRAL.NS','ATGL.NS','AUBANK.NS','AUROPHARMA.NS','AXISBANK.NS',
+    'BAJAJ-AUTO.NS','BAJAJFINSV.NS','BAJAJHLDNG.NS','BAJFINANCE.NS','BALKRISIND.NS',
+    'BANDHANBNK.NS','BANKBARODA.NS','BANKINDIA.NS','BATAINDIA.NS','BDL.NS','BEL.NS',
+    'BERGEPAINT.NS','BHARATFORG.NS','BHARTIARTL.NS','BHEL.NS','BIOCON.NS',
+    'BLUESTARCO.NS','BOSCHLTD.NS','BPCL.NS','BRITANNIA.NS','BSE.NS','CAMS.NS',
+    'CANBK.NS','CANFINHOME.NS','CDSL.NS','CESC.NS','CGPOWER.NS','CHOLAFIN.NS',
+    'CIPLA.NS','COALINDIA.NS','COCHINSHIP.NS','COFORGE.NS','COLPAL.NS','CONCOR.NS',
+    'CROMPTON.NS','CUMMINSIND.NS','DABUR.NS','DALBHARAT.NS','DEEPAKNTR.NS',
+    'DELHIVERY.NS','DIVISLAB.NS','DIXON.NS','DLF.NS','DMART.NS','DRREDDY.NS',
+    'EICHERMOT.NS','ESCORTS.NS','EXIDEIND.NS','FEDERALBNK.NS','FORCEMOT.NS',
+    'FORTIS.NS','GAIL.NS','GLENMARK.NS','GMRAIRPORT.NS','GNFC.NS','GODFRYPHLP.NS',
+    'GODREJPROP.NS','GRANULES.NS','GRASIM.NS','HAL.NS','HAVELLS.NS','HCLTECH.NS',
+    'HDFCAMC.NS','HDFCBANK.NS','HDFCLIFE.NS','HEROMOTOCO.NS','HFCL.NS','HINDALCO.NS',
+    'HINDPETRO.NS','HINDUNILVR.NS','HINDZINC.NS','HUDCO.NS','HYUNDAI.NS','ICICIBANK.NS',
+    'ICICIGI.NS','ICICIPRULI.NS','IDEA.NS','IDFCFIRSTB.NS','IEX.NS','IGL.NS','INDHOTEL.NS',
+    'INDIANB.NS','INDIGO.NS','INDUSINDBK.NS','INDUSTOWER.NS','INFY.NS','INOXWIND.NS','IOC.NS',
+    'IRCTC.NS','IRFC.NS','ITC.NS','JINDALSTEL.NS','JIOFIN.NS','JSWENERGY.NS','JSWSTEEL.NS',
+    'JUBLFOOD.NS','KALYANKJIL.NS','KEI.NS','KOTAKBANK.NS','KPITTECH.NS','LALPATHLAB.NS',
+    'LAURUSLABS.NS','LICHSGFIN.NS','LICI.NS','LODHA.NS','LT.NS','LTF.NS',
+    'LTTS.NS','LUPIN.NS','M&M.NS','M&MFIN.NS','MANAPPURAM.NS','MARICO.NS','MARUTI.NS',
+    'MAXHEALTH.NS','MAZDOCK.NS','MCX.NS','MFSL.NS','MGL.NS','MOTHERSON.NS','MOTILALOFS.NS',
+    'MPHASIS.NS','MRF.NS','MUTHOOTFIN.NS','NAM-INDIA.NS','NATIONALUM.NS','NAUKRI.NS',
+    'NBCC.NS','NCC.NS','NESTLEIND.NS','NHPC.NS','NIACL.NS','NMDC.NS','NTPC.NS',
+    'NYKAA.NS','OBEROIRLTY.NS','OFSS.NS','OIL.NS','ONGC.NS','PAGEIND.NS','PATANJALI.NS',
+    'PAYTM.NS','PIRAMALFIN.NS','PPLPHARMA.NS','PERSISTENT.NS','PETRONET.NS','PFC.NS',
+    'PGEL.NS','PHOENIXLTD.NS','PIDILITIND.NS','PIIND.NS','PNB.NS','PNBHOUSING.NS',
+    'POLICYBZR.NS','POLYCAB.NS','POONAWALLA.NS','POWERGRID.NS','POWERINDIA.NS',
+    'PRESTIGE.NS','PVRINOX.NS','RAMCOCEM.NS','RBLBANK.NS','RECLTD.NS','RELIANCE.NS',
+    'RVNL.NS','SAIL.NS','SBICARD.NS','SBILIFE.NS','SBIN.NS','SHREECEM.NS',
+    'SHRIRAMFIN.NS','SIEMENS.NS','SOLARINDS.NS','SONACOMS.NS','SRF.NS','STARHEALTH.NS',
+    'SUNPHARMA.NS','SUPREMEIND.NS','SUZLON.NS','SYNGENE.NS','TATACOMM.NS','TATACONSUM.NS',
+    'TATAELXSI.NS','TMCV.NS','TMPV.NS','TATAPOWER.NS','TATASTEEL.NS','TCS.NS',
+    'TECHM.NS','TIINDIA.NS','TITAN.NS','TORNTPHARM.NS','TORNTPOWER.NS','TRENT.NS',
+    'TVSMOTOR.NS','UBL.NS','ULTRACEMCO.NS','UNITDSPR.NS','UNOMINDA.NS','UPL.NS',
+    'VBL.NS','VEDL.NS','VOLTAS.NS','WAAREEENER.NS','WIPRO.NS','YESBANK.NS',
+    'ZYDUSLIFE.NS','360ONE.NS',
+]
+
+
+def _load_daily_blocked() -> set:
+    try:
+        f = Path(__file__).resolve().parent.parent / 'data' / 'blocked_today.txt'
+        if not f.exists():
+            return set()
+        syms = {s.strip() for s in f.read_text(encoding='utf-8').splitlines()
+                if s.strip() and not s.strip().startswith('#')}
+        if syms:
+            log.info("Daily blocked list: %d symbol(s) excluded: %s", len(syms), sorted(syms))
+        return syms
+    except Exception as e:
+        log.warning("Could not read blocked_today.txt: %s", e)
+        return set()
+
+
+def get_active_universe():
+    blocked = LETHAL | _load_daily_blocked()
+    return [s for s in FO_UNIVERSE_NS if s not in blocked]
+
+
+def to_fyers_symbol(ns_symbol: str) -> str:
+    return f"NSE:{ns_symbol.replace('.NS', '')}-EQ"

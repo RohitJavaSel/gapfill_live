@@ -1,0 +1,20 @@
+fyers-apiv3
+fastapi
+uvicorn[standard]
+python-dotenv
+pytz
+pyotp
+pytest
+wsproto          # uvicorn WS backend (avoids the websockets-lib version clash)
+
+# ── Kotak Neo v2 SDK — install SEPARATELY, then re-pin websocket-client ──────
+# The Kotak SDK and fyers-apiv3 hard-pin conflicting versions of shared libs:
+#     requests:          fyers 2.31.0   vs  neo 2.32.3
+#     websocket-client:  fyers 1.6.1    vs  neo 1.8.0
+# pip can't resolve both via `-r`, so install Kotak on its own:
+#   pip install "git+https://github.com/Kotak-Neo/Kotak-neo-api-v2.git@v2.0.1#egg=neo_api_client"
+# Then put websocket-client BACK to Fyers's version — Fyers uses it for the live
+# tick socket (our SL monitoring); we never use Kotak's websocket (data = Fyers,
+# orders = Kotak REST):
+#   pip install "websocket-client==1.6.1"
+# requests stays at 2.32.3 (works for both).

@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gap-Fill LIVE Trader</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js">
+document.addEventListener("DOMContentLoaded", async () => {
+  const bFyers = document.getElementById("btn-login-fyers");
+  if (bFyers) bFyers.addEventListener("click", loginFyers);
+  
+  const bKotak = document.getElementById("btn-login-kotak");
+  if (bKotak) bKotak.addEventListener("click", loginKotak);
+
+  document.getElementById("btn-start").addEventListener("click", () => traderAction("/api/start", "btn-start"));
+  document.getElementById("btn-stop").addEventListener("click",  () => traderAction("/api/stop",  "btn-stop"));
+  document.getElementById("btn-scan").addEventListener("click",  () => traderAction("/api/scan_now", "btn-scan"));
+  document.getElementById("btn-auto").addEventListener("click", toggleAuto);
+
+  // Initial load
+  await fetchStatus();
+  await loadHistory();
+  await loadWarehouseStatus();
+  connectWS();
+  
+  fetchKotakPortfolio();
+
+  // Periodic refresh
+  setInterval(fetchStatus, 15000);
+  setInterval(fetchKotakPortfolio, 10000); // refresh portfolio every 10s
+});
+</script>
+
+  <style>
+    :root {
+      --bg:       #0d1117;
+      --card:     #161b22;
+      --border:   #30363d;
+      --text:     #e6edf3;
+      --muted:    #8b949e;
+      --green:    #3fb950;
+      --red:      #f85149;
+      --yellow:   #d29922;
+      --blue:     #58a6ff;
+      --purple:   #bc8cff;
+      --tab-act:  #21262d;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: 'Segoe UI', system-ui, sans-serif; font-size: 14px; }
+
+    /* ── Top bar ── */
+    .topbar { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--card); flex-wrap: wrap; }
+    .topbar h1 { font-size: 16px; font-weight: 700; color: var(--text); flex: 1; white-space: nowrap; }
+    .badge { padding: 3px 10px; border-radius: 12px; font-size: 11px; font-weight: 700; letter-spacing: .5px; text-transform: uppercase; }
+    .badge-idle    { background: #21262d; color: var(--muted); }
+    .badge-running { background: #1a3a1a; color: var(--green); }
+    .badge-stopped { background: #3a1a1a; color: var(--red); }
+    .btn { padding: 6px 14px; border-radius: 6px; border: 1px solid var(--border); background: #21262d; color: var(--text); cursor: pointer; font-size: 13px; transition: background .15s; white-space: nowrap; }
+    .btn:hover:not(:disabled) { background: #2d333b; }
+    .btn:disabled { opacity: .45; cursor: not-allowed; }
+    .btn-green { border-color: var(--green); color: var(--green); }
+    .btn-green:hover:not(:disabled) { background: #1a3a1a; }
+    .btn-red   { border-color: var(--red); color: var(--red); }
+    .btn-red:hover:not(:disabled)   { background: #3a1a1a; }
+    .btn-blue  { border-color: var(--blue); color: var(--blue); }
+    .btn-blue:hover:not(:disabled)  { background: #1a2a3a; }
+    .btn-sm    { padding: 4px 10px; font-size: 12px; }
+
+    /* ── Tab bar ── */
+    .tabbar { display: flex; gap: 2px; padding: 0 20px; background: var(--bg); border-bottom: 1px solid var(--border); overflow-x: auto; }
+    .tab { padding: 10px 18px; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; font-size: 13px; white-space: nowrap; transition: color .15s; user-select: none; }
+    .tab:hover { color: var(--text); }
+    .tab.active { color: var(--text); border-bottom-color: var(--blue); background: var(--tab-act); }
+    .tab-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; }
+    .dot-green  { background: var(--green); }
+    .dot-red    { background: var(--red); }
+    .dot-muted  { background: var(--muted); }
+
+    /* ── Tab panels ── */
+    .tab-panel { display: none; padding: 20px; }
+    .tab-panel.active { display: block; }
+
+    /* ── Cards & grid ── */
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .card-title { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; margin-bottom: 12px; }
+    .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+    .stat { background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 12px 14px; }
+    .stat-label { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+    .stat-value { font-size: 20px; font-weight: 700; }
+    .pnl-pos { color: var(--green); }
+    .pnl-neg { color: var(--red); }
+    .pnl-neu { color: var(--text); }
+
+    /* ── Tables ── */
+    .tbl-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; }
+    th { font-size: 11px; color: var(--muted); font-weight: 600; text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    td { padding: 7px 10px; border-bottom: 1px solid #21262d; font-size: 13px; vertical-align: middle; }
+    tr:hover td { background: #1c2128; }
+    .empty-row td { color: var(--muted); font-style: italic; text-align: center; padding: 20px; }
+
+    /* ── Settings form ── */
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 600px) { .form-grid { grid-template-columns: 1fr; } }
+    .form-field { display: flex; flex-direction: column; gap: 5px; }
+    .form-field label { font-size: 12px; color: var(--muted); }
+    .form-input { background: #0d1117; border: 1px solid var(--border); border-radius: 5px; color: var(--text); padding: 7px 10px; font-size: 13px; width: 100%; }
+    .form-input:focus { outline: none; border-color: var(--blue); }
+    .input-wrap { position: relative; display: flex; }
+    .input-wrap .form-input { padding-right: 36px; }
+    .btn-eye { position: absolute; right: 0; top: 0; bottom: 0; width: 34px; background: none; border: none; color: var(--muted); cursor: pointer; font-size: 15px; }
+    .btn-eye:hover { color: var(--text); }
+    .form-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+    .form-msg { font-size: 12px; margin-top: 6px; min-height: 16px; }
+
+    /* ── Account list ── */
+    .acc-card { background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 12px 14px; margin-bottom: 8px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .acc-info { flex: 1; min-width: 120px; }
+    .acc-label { font-weight: 600; }
+    .acc-user  { font-size: 12px; color: var(--muted); }
+    .acc-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+    .acc-badge { padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+    .acc-badge-ok  { background: #1a3a1a; color: var(--green); }
+    .acc-badge-err { background: #3a1a1a; color: var(--red); }
+    .acc-badge-neu { background: #21262d; color: var(--muted); }
+    .acc-actions { display: flex; gap: 6px; }
+
+    /* ── Collapsible add-account form ── */
+    .coll-trigger { cursor: pointer; display: flex; align-items: center; gap: 6px; padding: 8px 0; color: var(--blue); font-size: 13px; user-select: none; }
+    .coll-body { display: none; }
+    .coll-body.open { display: block; }
+
+    /* ── Inline edit overlay ── */
+    .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.7); z-index: 100; align-items: center; justify-content: center; }
+    .modal-overlay.open { display: flex; }
+    .modal { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 24px; width: 420px; max-width: 95vw; }
+    .modal h3 { margin-bottom: 16px; font-size: 15px; }
+    .modal-actions { display: flex; gap: 8px; margin-top: 16px; justify-content: flex-end; }
+
+    /* ── Section divider ── */
+    .section-title { font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; margin-bottom: 10px; margin-top: 4px; }
+
+    /* ── History chart ── */
+    .chart-wrap { height: 180px; position: relative; }
+    canvas { max-height: 180px; }
+
+    /* ── Auth status strip ── */
+    .auth-strip { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-radius: 6px; background: #0d1117; border: 1px solid var(--border); margin-bottom: 14px; flex-wrap: wrap; }
+    .auth-strip-label { flex: 1; font-size: 13px; }
+
+    /* ── Scrollbar ── */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: var(--bg); }
+    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+  </style>
+</head>
+<body>
+
+<!-- ══════════════════════ TOP BAR ══════════════════════ -->
+<div class="topbar">
+  <h1>⚡ Gap-Fill LIVE Trader</h1>
+  <span id="state-badge" class="badge badge-idle">IDLE</span>
+  <button class="btn btn-blue" id="btn-login-fyers">⚡ Fyers Login</button>
+  <button class="btn" id="btn-login-kotak" style="background:#e67e00;color:#fff">🔐 Kotak Login</button>
+  <button class="btn btn-green" id="btn-start" disabled>▶ Start</button>
+  <button class="btn btn-red"   id="btn-stop"  disabled>■ Stop</button>
+  <button class="btn"           id="btn-scan"  disabled>🔍 Scan Now</button>
+  <button class="btn" id="btn-auto" title="Auto: log in, refresh data, and arm every trading morning at 9:00, then trade & stop on schedule">🤖 Auto: OFF</button>
+  <span id="topbar-msg" style="font-size:12px;color:var(--muted);"></span>
+</div>
+
+<!-- ══════════════════════ OVERVIEW TAB ══════════════════════ -->
+<div class="tab-panel active" id="panel-overview">
+
+  <!-- Aggregate stats -->
+  <div class="card">
+    <div class="card-title">Session P&amp;L</div>
+    <div class="stat-grid">
+      <div class="stat"><div class="stat-label">Session Realised</div><div class="stat-value" id="agg-session-pnl">—</div></div>
+      <div class="stat"><div class="stat-label">Open Unrealised</div><div class="stat-value" id="agg-unreal">—</div></div>
+      <div class="stat"><div class="stat-label">Total P&amp;L</div><div class="stat-value" id="agg-total-pnl">—</div></div>
+      <div class="stat"><div class="stat-label">Open Positions</div><div class="stat-value" id="agg-open-pos">—</div></div>
+    </div>
+  </div>
+
+
+  <!-- Kotak Margin Overview -->
+  <div class="card" id="card-kotak-portfolio" style="display:none; border: 1px solid #e67e00;">
+    <div class="card-title" style="color: #e67e00;">Kotak Account Margin</div>
+    <div class="stat-grid" style="margin-bottom: 0;">
+      <div class="stat"><div class="stat-label">Available Margin</div><div class="stat-value" id="kotak-margin">—</div></div>
+      <div class="stat"><div class="stat-label">Used Margin</div><div class="stat-value" id="kotak-used-margin">—</div></div>
+    </div>
+  </div>
+
+  <!-- Combined positions -->
+  <div class="card">
+    <div class="card-title">All Open Positions</div>
+    <div class="tbl-wrap">
+      <table id="tbl-all-positions">
+        <thead><tr>
+          <th>Symbol</th><th>Dir</th><th>Gap%</th><th>Entry</th>
+          <th>Trail SL</th><th>Last</th><th>Unrealised</th><th>Status</th>
+        </tr></thead>
+        <tbody id="tbody-all-positions">
+          <tr class="empty-row"><td colspan="8">No open positions</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  
+  <!-- Closed trades -->
+  <div class="card">
+    <div class="card-title">Closed Today</div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>Symbol</th><th>Dir</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Net P&amp;L</th><th>Reason</th></tr></thead>
+        <tbody id="tbody-closed"><tr class="empty-row"><td colspan="7">No closed trades today</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- History chart -->
+  <div class="card">
+    <div class="card-title">Daily P&amp;L History</div>
+    <div class="chart-wrap"><canvas id="chart-history"></canvas></div>
+  </div>
+
+  <!-- Warehouse / data refresh -->
+  <div class="card">
+    <div class="card-title">Historical Data (Warehouse)</div>
+    <div class="stat-grid" style="margin-bottom:12px">
+      <div class="stat"><div class="stat-label">Stocks (fresh)</div><div class="stat-value" id="wh-fresh">—</div></div>
+      <div class="stat"><div class="stat-label">Stocks (total)</div><div class="stat-value" id="wh-total">—</div></div>
+      <div class="stat"><div class="stat-label">NIFTY bars</div><div class="stat-value" id="wh-index">—</div></div>
+    </div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap">
+      <button class="btn" id="btn-wh-refresh" onclick="warehouseOp('refresh')">⟳ Refresh (incremental)</button>
+      <button class="btn" id="btn-wh-bootstrap" onclick="warehouseOp('bootstrap')" style="background:#555">⬇ Bootstrap (60 days)</button>
+    </div>
+    <div id="wh-msg" style="margin-top:8px;font-size:0.85rem;color:#aaa"></div>
+  </div>
+
+</div>
+
+<script>
+/* ═══════════════════════════════════════════════════
+   HELPERS
+═══════════════════════════════════════════════════ */
+const $ = id => document.getElementById(id);
+const fmtRs = v => {
+  if (v == null || isNaN(v)) return '—';
+  const n = parseFloat(v);
+  const cls = n > 0 ? 'pnl-pos' : n < 0 ? 'pnl-neg' : 'pnl-neu';
+  return `<span class="${cls}">${n >= 0 ? '+' : ''}₹${n.toLocaleString('en-IN',{minimumFractionDigits:0,maximumFractionDigits:0})}</span>`;
+};
+const fmtNum = v => v == null ? '—' : parseFloat(v).toLocaleString('en-IN',{maximumFractionDigits:2});
+
+/* ═══════════════════════════════════════════════════
+   STATUS FETCH + RENDER
+═══════════════════════════════════════════════════ */
+let _histChart = null;
+let _lastAuth  = false;
+
+async function fetchStatus() {
+  try {
+    const r  = await fetch('/api/status');
+    const d  = await r.json();
+    const tr = d.trader || {};
+    _lastAuth = !!d.authenticated;
+    renderStatus(d, tr);
+    if (d.config) renderConfig(d.config);
+  } catch(e) {}
+}
+
+function renderStatus(d, tr) {
+  // State badge — the backend emits IDLE / WAITING / SCANNING / TRADING / STOPPED
+  const state = (tr.state || 'idle').toUpperCase();
+  const ACTIVE = ['WAITING', 'SCANNING', 'TRADING'];
+  const running = ACTIVE.includes(state);
+  const badge = $('state-badge');
+  badge.textContent = state;
+  badge.className = 'badge ' + (running ? 'badge-running' : state === 'STOPPED' ? 'badge-stopped' : 'badge-idle');
+
+  
+  // Update Auth Buttons
+  if (typeof d.fyers_authenticated !== "undefined") {
+    const bFyers = $("btn-login-fyers");
+    if (bFyers) {
+      bFyers.textContent = d.fyers_authenticated ? "✅ Fyers Logged In" : "⚡ Fyers Login";
+      bFyers.style.background = d.fyers_authenticated ? "var(--green)" : "#238636";
+      bFyers.disabled = d.fyers_authenticated;
+    }
+  }
+  if (typeof d.kotak_authenticated !== "undefined") {
+    const bKotak = $("btn-login-kotak");
+    if (bKotak) {
+      bKotak.textContent = d.kotak_authenticated ? "✅ Kotak Logged In" : "🔐 Kotak Login";
+      bKotak.style.background = d.kotak_authenticated ? "var(--green)" : "#e67e00";
+      bKotak.disabled = d.kotak_authenticated;
+    }
+  }
+
+  // Buttons
+  const anyAuth  = d.authenticated;
+  $('btn-start').disabled = !anyAuth || running;
+  $('btn-stop').disabled  = !running;
+  $('btn-scan').disabled  = !anyAuth || !running;
+
+  // Auto-mode toggle reflects current state
+  const autoOn = !!tr.auto_mode;
+  window._autoMode = autoOn;
+  const autoBtn = $('btn-auto');
+  if (autoBtn) {
+    autoBtn.textContent = autoOn ? '🤖 Auto: ON' : '🤖 Auto: OFF';
+    autoBtn.style.background = autoOn ? 'var(--green)' : '';
+    autoBtn.style.color      = autoOn ? '#fff' : '';
+  }
+
+  // Aggregate stats
+  const agg = tr.aggregate || {};
+  $('agg-session-pnl').innerHTML = fmtRs(agg.session_pnl);
+  $('agg-unreal').innerHTML      = fmtRs(agg.open_unrealized);
+  $('agg-total-pnl').innerHTML   = fmtRs(agg.total_pnl);
+  $('agg-open-pos').textContent  = agg.open_positions != null ? agg.open_positions : '—';
+
+  // All-positions table
+  renderAllPositions(tr.positions || {});
+
+  // Render Closed Today
+  const accounts = tr.accounts || [];
+  if (accounts.length > 0) {
+    const acc = accounts[0];
+    const tbody = $('tbody-closed');
+    const closed = acc.closed_today || [];
+    if (!closed.length) {
+      tbody.innerHTML = '<tr class="empty-row"><td colspan="7">No closed trades today</td></tr>';
+    } else {
+      tbody.innerHTML = [...closed].reverse().map(t => {
+        const dirBadge = t.direction === 'SHORT'
+          ? `<span style="color:var(--red)">▼ SHORT</span>`
+          : `<span style="color:var(--green)">▲ LONG</span>`;
+        return `<tr>
+          <td><strong>${t.ns_symbol || t.fyers_symbol || ''}</strong></td>
+          <td>${dirBadge}</td>
+          <td>${t.qty || '—'}</td>
+          <td>${t.entry_fill != null ? fmtNum(t.entry_fill) : '—'}</td>
+          <td>${t.exit_fill  != null ? fmtNum(t.exit_fill)  : '—'}</td>
+          <td>${fmtRs(t.net_pnl)}</td>
+          <td style="font-size:11px;color:var(--muted)">${t.exit_reason || '—'}</td>
+        </tr>`;
+      }).join('');
+    }
+  }
+}
+
+function renderAllPositions(positions) {
+  const tbody = $('tbody-all-positions');
+  const syms  = Object.keys(positions);
+  if (!syms.length) {
+    tbody.innerHTML = '<tr class="empty-row"><td colspan="8">No open positions</td></tr>';
+    return;
+  }
+  tbody.innerHTML = syms.map(sym => {
+    const p    = positions[sym];
+    const legs = p.legs || {};
+    const openLegs = Object.values(legs).filter(l => l.status === 'OPEN' || l.status === 'PENDING_ENTRY' || l.status === 'CLOSING');
+    if (!openLegs.length) return '';
+    const totalUnreal = openLegs.reduce((s,l) => s + (l.unrealized || 0), 0);
+    const entryFills  = openLegs.map(l => l.entry_fill ? fmtNum(l.entry_fill) : '—').join(', ');
+    const accLabels   = Object.keys(legs).filter(u => legs[u].status === 'OPEN' || legs[u].status === 'PENDING_ENTRY' || legs[u].status === 'CLOSING').join(', ');
+    const dirBadge    = p.direction === 'SHORT'
+      ? `<span style="color:var(--red)">▼ SHORT</span>`
+      : `<span style="color:var(--green)">▲ LONG</span>`;
+    return `<tr>
+      <td><strong>${p.ns_symbol || sym}</strong></td>
+      <td>${dirBadge}</td>
+      <td>${p.gap_pct != null ? p.gap_pct.toFixed(2)+'%' : '—'}</td>
+      <td>${entryFills}</td>
+      <td>${p.trail_sl != null ? fmtNum(p.trail_sl) : '—'}</td>
+      <td>${p.last_price != null ? fmtNum(p.last_price) : '—'}</td>
+      <td>${fmtRs(totalUnreal)}</td>
+      <td style="font-size:11px;color:var(--muted)">${accLabels}</td>
+    </tr>`;
+  }).join('');
+  if (!tbody.innerHTML.trim()) {
+    tbody.innerHTML = '<tr class="empty-row"><td colspan="8">No open positions</td></tr>';
+  }
+}
+
+function renderAccPositions(username, positions) {
+  const tbody = $(`acc-pos-${username}`);
+  if (!tbody) return;
+  const rows = [];
+  Object.values(positions).forEach(p => {
+    const leg = (p.legs || {})[username];
+    if (!leg || (leg.status !== 'OPEN' && leg.status !== 'PENDING_ENTRY' && leg.status !== 'CLOSING')) return;
+    const dirBadge = p.direction === 'SHORT'
+      ? `<span style="color:var(--red)">▼</span>`
+      : `<span style="color:var(--green)">▲</span>`;
+    rows.push(`<tr>
+      <td><strong>${p.ns_symbol}</strong></td>
+      <td>${dirBadge} ${p.direction}</td>
+      <td>${leg.qty || '—'}</td>
+      <td>${leg.entry_fill != null ? fmtNum(leg.entry_fill) : '—'}</td>
+      <td>${p.last_price != null ? fmtNum(p.last_price) : '—'}</td>
+      <td>${p.trail_sl != null ? fmtNum(p.trail_sl) : '—'}</td>
+      <td>${fmtRs(leg.unrealized)}</td>
+      <td><span style="color:var(--muted);font-size:11px">${leg.status}</span></td>
+    </tr>`);
+  });
+  tbody.innerHTML = rows.length
+    ? rows.join('')
+    : '<tr class="empty-row"><td colspan="8">No open positions</td></tr>';
+}
+
+function renderAccClosed(username, closed) {
+  const tbody = $(`acc-closed-${username}`);
+  if (!tbody) return;
+  if (!closed.length) {
+    tbody.innerHTML = '<tr class="empty-row"><td colspan="7">No closed trades today</td></tr>';
+    return;
+  }
+  tbody.innerHTML = [...closed].reverse().map(t => {
+    const dirBadge = t.direction === 'SHORT'
+      ? `<span style="color:var(--red)">▼</span>`
+      : `<span style="color:var(--green)">▲</span>`;
+    return `<tr>
+      <td><strong>${t.ns_symbol || t.fyers_symbol || ''}</strong></td>
+      <td>${dirBadge} ${t.direction || ''}</td>
+      <td>${t.qty || '—'}</td>
+      <td>${t.entry_fill != null ? fmtNum(t.entry_fill) : '—'}</td>
+      <td>${t.exit_fill  != null ? fmtNum(t.exit_fill)  : '—'}</td>
+      <td>${fmtRs(t.net_pnl)}</td>
+      <td style="font-size:11px;color:var(--muted)">${t.exit_reason || '—'}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderConfig(cfg) {
+  const grid = $('cfg-grid');
+  if (!grid) return;
+  const items = [
+    ['Top N',           cfg.top_n],
+    ['Gap Min',         cfg.gap_min_pct + '%'],
+    ['Gap Max',         cfg.gap_max_pct + '%'],
+    ['Init ATR Mult',   cfg.init_atr_mult + '×'],
+    ['Trail ATR Mult',  cfg.trail_atr_mult + '×'],
+    ['ATR Period',      cfg.atr_period],
+    ['Force Exit',      String(cfg.force_exit_hhmm).padStart(4,'0').replace(/(\d{2})(\d{2})/,'$1:$2')],
+    ['Circuit Breaker', '₹'+cfg.circuit_breaker_rs],
+    ['Max Loss/Stock',  '₹'+cfg.max_loss_per_stock_rs],
+    ['F-Filter',        cfg.f_filter_on ? 'ON ('+cfg.f_nifty_thr+'×)' : 'OFF'],
+    ['Live Trading',    cfg.live_trading ? '🟢 ON' : '🔴 OFF'],
+  ];
+  grid.innerHTML = items.map(([label,val]) =>
+    `<div class="stat"><div class="stat-label">${label}</div><div class="stat-value" style="font-size:15px;">${val}</div></div>`
+  ).join('');
+}
+
+/* ═══════════════════════════════════════════════════
+   HISTORY CHART
+═══════════════════════════════════════════════════ */
+async function loadHistory() {
+  try {
+    const r    = await fetch('/api/history');
+    const rows = await r.json();
+    if (!rows.length) return;
+    const labels = rows.map(r => r.date);
+    const data   = rows.map(r => r.net_pnl);
+    const colors = data.map(v => v >= 0 ? 'rgba(63,185,80,.8)' : 'rgba(248,81,73,.8)');
+    const ctx = $('chart-history').getContext('2d');
+    if (_histChart) _histChart.destroy();
+    _histChart = new Chart(ctx, {
+      type: 'bar',
+      data: { labels, datasets: [{ data, backgroundColor: colors, borderRadius: 3, borderSkipped: false }] },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: { legend: { display: false }, tooltip: { callbacks: {
+          label: ctx => '₹' + ctx.raw.toLocaleString('en-IN',{maximumFractionDigits:0})
+        }}},
+        scales: {
+          x: { ticks: { color: '#8b949e', font: {size:10} }, grid: { color: '#21262d' } },
+          y: { ticks: { color: '#8b949e', font: {size:10},
+                         callback: v => '₹'+v.toLocaleString('en-IN',{maximumFractionDigits:0}) },
+               grid: { color: '#21262d' } }
+        }
+      }
+    });
+  } catch(e) {}
+}
+
+
+/* ═══════════════════════════════════════════════════
+   AUTH
+═══════════════════════════════════════════════════ */
+async function loginFyers() {
+  const btn = document.getElementById("btn-login-fyers");
+  if(btn) { btn.disabled = true; btn.textContent = "⏳ Logging in..."; }
+  try {
+    const res = await fetch("/auth/fyers", {method:"POST"});
+    const data = await res.json();
+    if(data.error) alert("Fyers login error: " + data.error);
+    fetchStatus();
+  } catch(e) {
+    alert("Network error");
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function loginKotak() {
+  const btn = document.getElementById("btn-login-kotak");
+  if(btn) { btn.disabled = true; btn.textContent = "⏳ Logging in..."; }
+  try {
+    const res = await fetch("/auth/kotak", {method:"POST"});
+    const data = await res.json();
+    if(data.error) alert("Kotak login error: " + data.error);
+    fetchStatus();
+  } catch(e) {
+    alert("Network error");
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+/* ═══════════════════════════════════════════════════
+   TRADER CONTROLS
+═══════════════════════════════════════════════════ */
+async function traderAction(path, btnId) {
+  const btn = $(btnId);
+  if (btn) btn.disabled = true;
+  try {
+    await fetch(path, { method:'POST' });
+    await fetchStatus();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/* ═══════════════════════════════════════════════════
+   WAREHOUSE
+═══════════════════════════════════════════════════ */
+async function loadWarehouseStatus() {
+  try {
+    const d = await fetch('/api/warehouse/status').then(r => r.json());
+    const el = id => document.getElementById(id);
+    if (el('wh-fresh')) el('wh-fresh').textContent = d.n_stocks_fresh ?? '—';
+    if (el('wh-total')) el('wh-total').textContent = d.n_stocks_total ?? '—';
+    if (el('wh-index')) el('wh-index').textContent = d.index_bars ?? '—';
+  } catch(e) {
+    console.warn('warehouse status failed', e);
+  }
+}
+
+async function warehouseOp(op) {
+  const msgEl  = document.getElementById('wh-msg');
+  const btnRef = document.getElementById(op === 'refresh' ? 'btn-wh-refresh' : 'btn-wh-bootstrap');
+  if (btnRef) btnRef.disabled = true;
+  if (msgEl)  msgEl.textContent = op === 'refresh' ? 'Refreshing… (may take 1-2 min)' : 'Bootstrapping 60 days… (may take 5-10 min)';
+  try {
+    const r = await fetch('/api/warehouse/' + op, { method: 'POST' });
+    const d = await r.json();
+    if (d.error) {
+      if (msgEl) msgEl.textContent = '✗ ' + d.error;
+    } else {
+      if (msgEl) msgEl.textContent = '✓ Done — ' + JSON.stringify(d.result || {});
+      loadWarehouseStatus();
+    }
+  } catch(e) {
+    if (msgEl) msgEl.textContent = '✗ ' + e.message;
+  } finally {
+    if (btnRef) btnRef.disabled = false;
+  }
+}
+
+/* ═══════════════════════════════════════════════════
+   UTIL
+═══════════════════════════════════════════════════ */
+function toggleVis(inputId, btn) {
+  const el = $(inputId);
+  el.type = el.type === 'password' ? 'text' : 'password';
+  btn.style.opacity = el.type === 'text' ? '1' : '.6';
+}
+
+/* ═══════════════════════════════════════════════════
+   WEBSOCKET
+═══════════════════════════════════════════════════ */
+async function toggleAuto() {
+  const next = !window._autoMode;
+  const msg  = $('topbar-msg');
+  if (msg) msg.textContent = next ? 'Enabling auto mode…' : 'Disabling auto mode…';
+  try {
+    const r = await fetch('/api/auto_mode', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ enabled: next }),
+    });
+    const d = await r.json();
+    window._autoMode = !!d.auto_mode;
+    if (msg) msg.textContent = window._autoMode
+      ? '🤖 Auto ON — will log in, refresh data & arm at 9:00 each trading day'
+      : 'Auto mode off';
+    fetchStatus();
+  } catch(e) {
+    if (msg) msg.textContent = '✗ ' + e.message;
+  }
+}
+
+function connectWS() {
+  const ws = new WebSocket('ws://' + location.host + '/ws');
+  ws.onmessage = e => {
+    try {
+      const tr = JSON.parse(e.data);
+      // Don't assume authenticated — reuse the last value learned from /api/status
+      renderStatus({ authenticated: _lastAuth, trader: tr }, tr);
+    } catch(_) {}
+  };
+  ws.onclose = () => setTimeout(connectWS, 3000);
+}
+
+/* ═══════════════════════════════════════════════════
+   BOOT
+═══════════════════════════════════════════════════ */
+let _kotakFetchActive = false;
+async function fetchKotakPortfolio() {
+  if (!_lastAuth || _kotakFetchActive) return;
+  _kotakFetchActive = true;
+  try {
+    const r = await fetch("/api/kotak/portfolio");
+    if (!r.ok) {
+      _kotakFetchActive = false;
+      return;
+    }
+    const d = await r.json();
+    if (d.error) {
+      _kotakFetchActive = false;
+      return;
+    }
+    
+    $("card-kotak-portfolio").style.display = "block";
+    if (d.limits) {
+      const margin = d.limits.Net;
+      const used = d.limits.MarginUsed;
+      if (margin) $("kotak-margin").textContent = "₹" + parseFloat(margin).toLocaleString("en-IN");
+      if (used) $("kotak-used-margin").textContent = "₹" + parseFloat(used).toLocaleString("en-IN");
+    }
+  } catch (e) {
+    console.error("Kotak fetch failed", e);
+  } finally {
+    _kotakFetchActive = false;
+  }
+}
+
+document.addEventListener("DOMContentLoaded", async () => {
+  const bFyers = document.getElementById("btn-login-fyers");
+  if (bFyers) bFyers.addEventListener("click", loginFyers);
+  
+  const bKotak = document.getElementById("btn-login-kotak");
+  if (bKotak) bKotak.addEventListener("click", loginKotak);
+
+  document.getElementById("btn-start").addEventListener("click", () => traderAction("/api/start", "btn-start"));
+  document.getElementById("btn-stop").addEventListener("click",  () => traderAction("/api/stop",  "btn-stop"));
+  document.getElementById("btn-scan").addEventListener("click",  () => traderAction("/api/scan_now", "btn-scan"));
+  document.getElementById("btn-auto").addEventListener("click", toggleAuto);
+
+  // Initial load
+  await fetchStatus();
+  await loadHistory();
+  await loadWarehouseStatus();
+  connectWS();
+  
+  fetchKotakPortfolio();
+
+  // Periodic refresh
+  setInterval(fetchStatus, 15000);
+  setInterval(fetchKotakPortfolio, 10000); // refresh portfolio every 10s
+});
+</script>
+
+</body>
+</html>

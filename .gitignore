@@ -1,0 +1,33 @@
+# Environments
+.env
+.venv/
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Logs and databases
+*.log
+data/
+data/accounts.json
+data/live_state.json
+data/logs/
+data/tokens/
+data/warehouse/
+
+# API keys / PEM files
+*.pem
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+.playwright-mcp/
+.pytest_cache/
+pytest-cache-files-*/
