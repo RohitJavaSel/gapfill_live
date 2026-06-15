@@ -228,12 +228,15 @@ class LiveTrader:
             if now_ts >= self.login_backoff_until and (now_ts - self.last_login_check_time >= 60):
                 self.last_login_check_time = now_ts
                 
-                # Not fully authenticated, try to log in
-                if not pool.can_trade():
-                    log.info("AUTO: not fully authenticated, attempting login...")
+                # Check if we need a fresh daily token
+                needs_daily_login = (self.last_auto_login_date != today)
+                
+                # Try to log in if not fully authenticated OR it's a new day
+                if not pool.can_trade() or needs_daily_login:
+                    log.info("AUTO: not fully authenticated or new day detected, attempting login...")
                     success = True
                     
-                    if pool.get_data_client() is None:
+                    if pool.get_data_client() is None or needs_daily_login:
                         try:
                             res = pool.login_fyers()
                             if isinstance(res, dict) and 'error' in res:
@@ -243,7 +246,7 @@ class LiveTrader:
                             log.error("AUTO Fyers login exception: %s", e)
                             success = False
                             
-                    if pool.get_execution_client() is None:
+                    if pool.get_execution_client() is None or needs_daily_login:
                         try:
                             res = pool.login_kotak()
                             if isinstance(res, dict) and 'error' in res:
