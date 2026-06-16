@@ -59,6 +59,8 @@ class FyersClient:
         self._token_date: Optional[date] = None
         self._ws = None
         self._on_tick: Optional[Callable] = None
+        self._last_tick_time: float = 0.0       # epoch of last WS tick received
+        self._ws_start_cooldown_until: float = 0.0  # don't restart WS before this epoch
         # Full set of symbols we WANT subscribed. On every (re)connect we
         # resubscribe this entire set, so an auto-reconnect never silently drops
         # the position symbols added after start_ws().
@@ -445,9 +447,16 @@ class FyersClient:
     def start_ws(self, symbols: list, on_tick: Callable[[list], None]):
         import threading
         from fyers_apiv3.FyersWebsocket import data_ws
+        now = time.time()
+        if now < self._ws_start_cooldown_until:
+            log.info("[%s] WS start_ws: cooldown active (%.0fs left), skipping",
+                     self.account_id, self._ws_start_cooldown_until - now)
+            return
+        self._ws_start_cooldown_until = now + 15  # 15-second cooldown between restarts
         access = f"{self.client_id}:{self._access_token}"
         self._on_tick = on_tick
         self._desired_symbols = set(symbols)
+        self._last_tick_time = 0.0  # reset so staleness check starts fresh
         self._ws = data_ws.FyersDataSocket(
             access_token  = access,
             log_path      = '',
@@ -460,6 +469,7 @@ class FyersClient:
             on_message    = self._ws_on_msg,
         )
         threading.Thread(target=self._ws_run, daemon=True).start()
+        log.info("[%s] WS start_ws: new socket created, thread launched", self.account_id)
 
     def subscribe_symbols(self, symbols: list):
         # Always record the intent so a reconnect resubscribes these, even if
@@ -476,15 +486,26 @@ class FyersClient:
 
     def force_resubscribe(self):
         """Force the websocket to resubscribe to all desired symbols.
-        Used as a watchdog to recover from silent Fyers socket drops."""
-        if not self._ws or not self._desired_symbols:
+        If no tick has been received in 30 seconds, tear down the dead socket
+        so maybe_scan will build a fresh one next cycle."""
+        if not self._desired_symbols:
+            return
+        now = time.time()
+        # If we have a last_tick_time and it's been >30s, the socket is dead
+        if self._last_tick_time > 0 and (now - self._last_tick_time) > 30:
+            log.warning("[%s] WS watchdog: no tick in %.0fs — tearing down dead socket",
+                        self.account_id, now - self._last_tick_time)
+            self.stop_ws(keep_symbols=True)
+            return
+        if not self._ws:
             return
         syms = list(self._desired_symbols)
         try:
             self._ws.subscribe(symbols=syms, data_type='SymbolUpdate')
             log.info("[%s] WS watchdog: force resubscribed %d symbols", self.account_id, len(syms))
         except Exception as e:
-            log.warning("[%s] WS watchdog resubscribe failed: %s", self.account_id, e)
+            log.warning("[%s] WS watchdog resubscribe failed: %s — tearing down", self.account_id, e)
+            self.stop_ws(keep_symbols=True)
 
     def _ws_run(self):
         try:
@@ -514,19 +535,21 @@ class FyersClient:
         log.error("[%s] WS error: %s", self.account_id, msg)
 
     def _ws_on_msg(self, msg):
+        self._last_tick_time = time.time()
         if self._on_tick:
             try:
                 self._on_tick(msg)
             except Exception as e:
                 log.warning("[%s] on_tick raised: %s", self.account_id, e)
 
-    def stop_ws(self):
+    def stop_ws(self, keep_symbols: bool = False):
         if self._ws:
             try:
                 self._ws.close_connection()
             except Exception:
                 pass
             self._ws = None
+        if not keep_symbols:
             self._desired_symbols.clear()
 
 
