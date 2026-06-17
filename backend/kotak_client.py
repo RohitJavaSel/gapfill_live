@@ -40,6 +40,8 @@ from typing import Optional
 import pyotp
 import urllib3.util.connection as urllib3_cn
 
+from .instrument_master import get_instrument_master
+
 # Force IPv4 for all requests made by the Kotak SDK.
 # AWS Lightsail instances have IPv6 enabled, causing `requests` to connect to
 # Kotak via the IPv6 address. Kotak IP whitelists only contain the IPv4 address,
@@ -174,6 +176,15 @@ class KotakClient:
         ot   = _ORDER_TYPE_MAP.get(order_type, 'L')
         ts   = _fyers_to_kotak_symbol(symbol)
         tt   = 'B' if side == 1 else 'S'
+        # Defensive backstop: round to the symbol's true per-symbol tick (no-op if the
+        # caller already rounded). Guards every broker-bound price against NSE error
+        # 16283. direction='nearest'; directional stop rounding is applied upstream at
+        # the trader's SL site where the position's long/short side is known.
+        _im = get_instrument_master()
+        if ot not in ('MKT', 'SL-M') and limit_price:
+            limit_price = _im.round_to_tick(symbol, limit_price, "nearest")
+        if ot in ('SL', 'SL-M') and stop_price:
+            stop_price = _im.round_to_tick(symbol, stop_price, "nearest")
         price   = '0' if ot in ('MKT', 'SL-M') else "{:.2f}".format(round(limit_price, 2))
         trigger = "{:.2f}".format(round(stop_price, 2)) if ot in ('SL', 'SL-M') else '0'
 
@@ -217,6 +228,15 @@ class KotakClient:
         ot   = _ORDER_TYPE_MAP.get(order_type, 'L')
         ts   = _fyers_to_kotak_symbol(symbol)
         tt   = 'B' if side == 1 else 'S'
+        # Defensive backstop: round to the symbol's true per-symbol tick (no-op if the
+        # caller already rounded). Guards every broker-bound price against NSE error
+        # 16283. direction='nearest'; directional stop rounding is applied upstream at
+        # the trader's SL site where the position's long/short side is known.
+        _im = get_instrument_master()
+        if ot not in ('MKT', 'SL-M') and limit_price:
+            limit_price = _im.round_to_tick(symbol, limit_price, "nearest")
+        if ot in ('SL', 'SL-M') and stop_price:
+            stop_price = _im.round_to_tick(symbol, stop_price, "nearest")
         price   = '0' if ot in ('MKT', 'SL-M') else "{:.2f}".format(round(limit_price, 2))
         trigger = "{:.2f}".format(round(stop_price, 2)) if ot in ('SL', 'SL-M') else '0'
 

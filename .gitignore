@@ -31,3 +31,7 @@ data/warehouse/
 .playwright-mcp/
 .pytest_cache/
 pytest-cache-files-*/
+
+# Kotak Scrip Master daily cache (downloaded by backend/instrument_master.py)
+cache/
+scrip_master_*.csv

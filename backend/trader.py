@@ -45,6 +45,7 @@ from . import config
 from .account_pool import get_pool
 from .fyers_client import SIDE_BUY, SIDE_SELL, ORDER_TYPE_MARKET, ORDER_TYPE_SL_M, ORDER_TYPE_LIMIT
 from .strategy import scan_picks, update_trail
+from .instrument_master import get_instrument_master
 
 log = logging.getLogger(__name__)
 IST = pytz.timezone('Asia/Kolkata')
@@ -84,20 +85,10 @@ def _gross_pnl(direction: str, entry: float, exit_price: float, qty: int) -> flo
         return round((entry - exit_price) * qty, 2)
 
 
-def _round_to_tick(price: float) -> float:
-    if price < 250:
-        tick_size = 0.01
-    elif price <= 1000:
-        tick_size = 0.05
-    elif price <= 5000:
-        tick_size = 0.10
-    elif price <= 10000:
-        tick_size = 0.50
-    elif price <= 20000:
-        tick_size = 1.00
-    else:
-        tick_size = 5.00
-    return round(round(price / tick_size) * tick_size, 2)
+# NOTE: the former _round_to_tick(price) price-band heuristic was removed — NSE sets
+# the tick monthly per symbol on prior-month close, so it cannot be derived from the
+# live price (it rejected ONGC at 247.23 with error 16283). Per-symbol tick now comes
+# from instrument_master.get_instrument_master().round_to_tick(symbol, price, direction).
 
 
 # ── Tick integrity guard ──────────────────────────────────────────────────────
@@ -480,7 +471,7 @@ class LiveTrader:
             side = SIDE_BUY if p['direction'] == 'LONG' else SIDE_SELL
             buffer = p['entry'] * (config.ENTRY_LIMIT_BUFFER_PCT / 100.0)
             limit_price = p['entry'] + buffer if p['direction'] == 'LONG' else p['entry'] - buffer
-            limit_price = _round_to_tick(limit_price)
+            limit_price = get_instrument_master().round_to_tick(fyer_sym, limit_price, "nearest")
 
             oid = exec_cl.place_order(
                 symbol      = fyer_sym,
@@ -577,7 +568,7 @@ class LiveTrader:
                     pos = self.positions.get(fyers_sym, {})
                     ltp = pos.get('last_price')
                     if ltp and ltp > 0:
-                        new_limit = _round_to_tick(ltp)
+                        new_limit = get_instrument_master().round_to_tick(fyers_sym, ltp, "nearest")
                         if new_limit != ref.get('last_limit_price'):
                             exec_cl = pool.get_execution_client()
                             if exec_cl and hasattr(exec_cl, 'modify_order'):
@@ -665,7 +656,10 @@ class LiveTrader:
             qty        = leg['qty'],
             side       = sl_side,
             order_type = ORDER_TYPE_SL_M,
-            stop_price = _round_to_tick(trigger),
+            # round the stop AWAY from the position: LONG (sell-stop below) -> down,
+            # SHORT (buy-stop above) -> up, so the trigger never drifts into the trade.
+            stop_price = get_instrument_master().round_to_tick(
+                fyers_sym, trigger, "down" if pos['direction'] == 'LONG' else "up"),
             tag        = f'SL_{os.urandom(6).hex()}',
         )
         if sl_oid:
@@ -851,7 +845,7 @@ class LiveTrader:
         
         # Place at exact LTP for the 10-second exit chaser
         ltp = pos.get('last_price', pos.get('entry', 0))
-        limit_price = _round_to_tick(ltp)
+        limit_price = get_instrument_master().round_to_tick(fyers_sym, ltp, "nearest")
 
         oid = exec_cl.place_order(
             symbol     = fyers_sym,
@@ -976,7 +970,7 @@ class LiveTrader:
                         pos = self.positions.get(sym, {})
                         ltp = pos.get('last_price')
                         if ltp and ltp > 0:
-                            new_limit = _round_to_tick(ltp)
+                            new_limit = get_instrument_master().round_to_tick(sym, ltp, "nearest")
                             if new_limit != leg.get('exit_last_limit_price'):
                                 exec_cl = pool.get_execution_client()
                                 if exec_cl and hasattr(exec_cl, 'modify_order'):
