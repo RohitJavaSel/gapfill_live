@@ -274,6 +274,13 @@ class LiveTrader:
                             warehouse.run_daily(fy, keep_days=config.WAREHOUSE_KEEP_DAYS)
                         except Exception as e:
                             log.error("AUTO warehouse refresh failed: %s", e)
+                        # Kill the old WebSocket — it's still using yesterday's
+                        # token and will be rejected by Fyers. maybe_scan() will
+                        # rebuild it with the fresh token on its next cycle.
+                        data_client = pool.get_data_client()
+                        if data_client and getattr(data_client, '_ws', None) is not None:
+                            log.info("AUTO: tearing down stale WS after daily re-login")
+                            data_client.stop_ws(keep_symbols=True)
                         self._save_state()
 
                     if self.state in ('IDLE', 'STOPPED'):
