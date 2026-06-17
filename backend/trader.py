@@ -554,20 +554,32 @@ class LiveTrader:
             o          = ob.get(str(oid))
             if not o:
                 continue
-            status = o.get('status', 0)
-            if status == 2:   # TRADED
+            status     = o.get('status', 0)
+            filled_qty = int(o.get('filled_qty', 0))
+            
+            if status == 2:   # FULLY TRADED
                 fill_price = float(o.get('tradedPrice', 0))
                 if not fill_price:
                     fill_price = (self.positions.get(fyers_sym, {})
                                   .get('entry') or 0)
-                log.info("[%s] Entry FILLED: %s @ %.2f (order %s)",
-                         username, fyers_sym, fill_price, oid)
-                filled.append((oid, username, fyers_sym, fill_price))
-            elif status in (1, 5):
-                rej_rsn = o.get('_raw', {}).get('rejRsn', o.get('_raw', {}).get('rjctRsn', 'Unknown Reason'))
-                log.error("[%s] Entry order %s %s CANCELLED/REJECTED. Reason: %s",
-                          username, oid, fyers_sym, rej_rsn)
-                filled.append((oid, username, fyers_sym, None))
+                log.info("[%s] Entry FILLED: %s @ %.2f qty=%d (order %s)",
+                         username, fyers_sym, fill_price, filled_qty or ref.get('qty', 0), oid)
+                filled.append((oid, username, fyers_sym, fill_price, filled_qty or ref.get('qty', 0)))
+            elif status in (1, 5):   # CANCELLED / REJECTED
+                if filled_qty > 0:
+                    # Partial fill — some shares executed before cancellation
+                    fill_price = float(o.get('tradedPrice', 0))
+                    if not fill_price:
+                        fill_price = (self.positions.get(fyers_sym, {})
+                                      .get('entry') or 0)
+                    log.warning("[%s] Entry order %s %s PARTIAL FILL: %d of %d shares filled @ %.2f",
+                                username, oid, fyers_sym, filled_qty, ref.get('qty', 0), fill_price)
+                    filled.append((oid, username, fyers_sym, fill_price, filled_qty))
+                else:
+                    rej_rsn = o.get('_raw', {}).get('rejRsn', o.get('_raw', {}).get('rjctRsn', 'Unknown Reason'))
+                    log.error("[%s] Entry order %s %s CANCELLED/REJECTED. Reason: %s",
+                              username, oid, fyers_sym, rej_rsn)
+                    filled.append((oid, username, fyers_sym, None, 0))
             elif status == 6:  # OPEN/PENDING
                 # 5-second LTP chaser
                 now_ts = time.time()
@@ -614,7 +626,7 @@ class LiveTrader:
                                     # Update time so it doesn't spam on failure
                                     ref['last_modify_time'] = now_ts
 
-        for oid, username, fyers_sym, fill_price in filled:
+        for oid, username, fyers_sym, fill_price, actual_qty in filled:
             del self.pending_entries[oid]
             pos = self.positions.get(fyers_sym)
             if not pos:
@@ -625,6 +637,12 @@ class LiveTrader:
             if fill_price is None:
                 leg['status'] = 'FAILED'
                 continue
+
+            # For partial fills, update the leg qty to what actually filled
+            if actual_qty > 0 and actual_qty != leg['qty']:
+                log.info("[%s] Adjusting %s qty from %d to %d (partial fill)",
+                         username, pos['ns_symbol'], leg['qty'], actual_qty)
+                leg['qty'] = actual_qty
 
             # Recompute init_sl from actual fill
             atr = pos['atr']
