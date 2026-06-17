@@ -85,18 +85,8 @@ def _gross_pnl(direction: str, entry: float, exit_price: float, qty: int) -> flo
 
 
 def _round_to_tick(price: float) -> float:
-    if price < 250:
-        tick_size = 0.01
-    elif price <= 1000:
-        tick_size = 0.05
-    elif price <= 5000:
-        tick_size = 0.10
-    elif price <= 10000:
-        tick_size = 0.50
-    elif price <= 20000:
-        tick_size = 1.00
-    else:
-        tick_size = 5.00
+    """Round price to the nearest NSE equity tick size (₹0.05)."""
+    tick_size = 0.05
     return round(round(price / tick_size) * tick_size, 2)
 
 
@@ -526,6 +516,7 @@ class LiveTrader:
                     'side':         side,
                     'last_limit_price': limit_price,
                     'last_modify_time': time.time(),
+                    'created_at':       time.time(),
                 }
                 log.info("Entry order (LIMIT): %s %s qty=%d limit=%.2f → %s",
                          p['direction'], p['ns_symbol'], qty, limit_price, oid)
@@ -580,6 +571,19 @@ class LiveTrader:
             elif status == 6:  # OPEN/PENDING
                 # 5-second LTP chaser
                 now_ts = time.time()
+                created_at = ref.get('created_at', ref.get('last_modify_time', now_ts))
+                age = now_ts - created_at
+                
+                # Cancel if entry order has been pending for > 30 seconds
+                if age > 30:
+                    exec_cl = pool.get_execution_client()
+                    if exec_cl and hasattr(exec_cl, 'cancel_order'):
+                        log.warning("[%s] Entry chaser timeout (%.0fs): cancelling %s order %s",
+                                    username, age, fyers_sym, oid)
+                        exec_cl.cancel_order(order_id=oid)
+                    # Mark as cancelled so next poll picks it up as status 1/5
+                    continue
+                    
                 if now_ts - ref.get('last_modify_time', 0) >= 5:
                     pos = self.positions.get(fyers_sym, {})
                     ltp = pos.get('last_price')
