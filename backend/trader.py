@@ -265,6 +265,13 @@ class LiveTrader:
                             warehouse.run_daily(fy, keep_days=config.WAREHOUSE_KEEP_DAYS)
                         except Exception as e:
                             log.error("AUTO warehouse refresh failed: %s", e)
+                        # Pre-warm the per-symbol tick map (daily scrip-master download) now,
+                        # during morning init, so the first 09:15 entry doesn't pay the
+                        # network latency lazily on the order hot path.
+                        try:
+                            get_instrument_master().refresh_if_stale()
+                        except Exception as e:
+                            log.error("AUTO scrip-master pre-warm failed: %s", e)
                         self._save_state()
 
                     if self.state in ('IDLE', 'STOPPED'):
