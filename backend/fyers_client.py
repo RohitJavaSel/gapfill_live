@@ -36,6 +36,16 @@ STATUS_TRANSIT   = 4
 STATUS_REJECTED  = 5
 STATUS_PENDING   = 6
 
+# ── WS hard-reconnect (recover from Fyers error -99 server-side state) ────────
+# After ~24h of uptime Fyers' WS returns code -99 "Please provide less than 5000
+# symbols" on subscribe — server-side state accumulation on a still-open socket,
+# NOT a socket drop. Only a full TCP close+reopen clears it (the SDK's
+# reconnect=True and force_resubscribe() both reuse the corrupted connection).
+WS_ERR_HARD_RECONNECT_CODE        = -99
+WS_HARD_RECONNECT_ERROR_THRESHOLD = 3      # consecutive -99s before a hard reconnect
+WS_HARD_RECONNECT_COOLDOWN_SEC    = 300    # min seconds between hard reconnects
+WS_HARD_RECONNECT_PAUSE_SEC       = 3      # pause after close so Fyers releases state
+
 
 class FyersClient:
     """Per-account Fyers client. account_id = Fyers username (e.g. 'TK01248').
@@ -65,6 +75,10 @@ class FyersClient:
         # resubscribe this entire set, so an auto-reconnect never silently drops
         # the position symbols added after start_ws().
         self._desired_symbols: set = set()
+        # WS hard-reconnect state: streak of consecutive -99 errors, and the
+        # epoch of the last hard reconnect (for the cooldown).
+        self._consecutive_ws_errors = 0
+        self._last_hard_reconnect_at = 0.0
         self._load_persisted_token()
 
     def set_app_credentials(self, client_id: Optional[str] = None,
@@ -507,6 +521,37 @@ class FyersClient:
             log.warning("[%s] WS watchdog resubscribe failed: %s — tearing down", self.account_id, e)
             self.stop_ws(keep_symbols=True)
 
+    def _hard_reconnect(self):
+        """Full TCP close + reopen of the Fyers WebSocket.
+
+        Recovers from Fyers error -99 ("Please provide less than 5000 symbols"):
+        server-side state accumulation on a still-open socket after ~24h, which
+        neither the SDK's reconnect=True nor force_resubscribe() (subscribe on the
+        SAME socket) can clear. Only a fresh TCP connection resets it. Rate-limited
+        to one per WS_HARD_RECONNECT_COOLDOWN_SEC."""
+        now = time.time()
+        since = now - self._last_hard_reconnect_at
+        if since < WS_HARD_RECONNECT_COOLDOWN_SEC:
+            log.warning("[%s] WS hard reconnect skipped: cooldown (%.0fs of %ds)",
+                        self.account_id, since, WS_HARD_RECONNECT_COOLDOWN_SEC)
+            return
+        self._last_hard_reconnect_at = now
+        log.warning("[%s] WS hard reconnect initiated", self.account_id)
+        if self._ws:
+            try:
+                self._ws.close_connection()
+            except Exception as e:
+                log.warning("[%s] WS close during hard reconnect failed: %s",
+                            self.account_id, e)
+        self._ws = None
+        time.sleep(WS_HARD_RECONNECT_PAUSE_SEC)   # let Fyers release the stale state
+        # start_ws() has its own 15s anti-flap cooldown; clear it so this
+        # deliberate reconnect is never silently skipped.
+        self._ws_start_cooldown_until = 0.0
+        self.start_ws(list(self._desired_symbols), self._on_tick)
+        self._consecutive_ws_errors = 0
+        log.warning("[%s] WS hard reconnect complete", self.account_id)
+
     def _ws_run(self):
         try:
             self._ws.connect()
@@ -517,6 +562,8 @@ class FyersClient:
             self._ws = None
 
     def _ws_on_connect(self):
+        # Fresh connect → clear the -99 error streak.
+        self._consecutive_ws_errors = 0
         # Resubscribe the FULL desired set on every (re)connect, so an
         # auto-reconnect restores position-symbol ticks, not just the seed list.
         syms = list(self._desired_symbols)
@@ -533,6 +580,15 @@ class FyersClient:
 
     def _ws_on_error(self, msg):
         log.error("[%s] WS error: %s", self.account_id, msg)
+        # Fyers -99 is server-side state corruption, not a socket drop: count a
+        # streak and force a full close+reopen once it persists. Any other error
+        # resets the streak and is left to the SDK's own reconnect handling.
+        if isinstance(msg, dict) and msg.get('code') == WS_ERR_HARD_RECONNECT_CODE:
+            self._consecutive_ws_errors += 1
+            if self._consecutive_ws_errors >= WS_HARD_RECONNECT_ERROR_THRESHOLD:
+                self._hard_reconnect()
+        else:
+            self._consecutive_ws_errors = 0
 
     def _ws_on_msg(self, msg):
         self._last_tick_time = time.time()
