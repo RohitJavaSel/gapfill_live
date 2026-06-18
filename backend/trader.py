@@ -585,16 +585,6 @@ class LiveTrader:
                 now_ts = time.time()
                 created_at = ref.get('created_at', ref.get('last_modify_time', now_ts))
                 age = now_ts - created_at
-                
-                # Cancel if entry order has been pending for > 30 seconds
-                if age > 30:
-                    exec_cl = pool.get_execution_client()
-                    if exec_cl and hasattr(exec_cl, 'cancel_order'):
-                        log.warning("[%s] Entry chaser timeout (%.0fs): cancelling %s order %s",
-                                    username, age, fyers_sym, oid)
-                        exec_cl.cancel_order(order_id=oid)
-                    # Mark as cancelled so next poll picks it up as status 1/5
-                    continue
                     
                 if now_ts - ref.get('last_modify_time', 0) >= 5:
                     pos = self.positions.get(fyers_sym, {})
