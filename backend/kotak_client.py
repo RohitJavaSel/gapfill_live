@@ -165,8 +165,15 @@ class KotakClient:
     # ── Orders ──────────────────────────────────────────────────────────────
     def place_order(self, symbol: str, qty: int, side: int,
                     order_type: int, stop_price: float = 0,
-                    limit_price: float = 0, tag: str = '') -> Optional[str]:
-        """Place a MIS order. Returns Kotak order number (nOrdNo) or None."""
+                    limit_price: float = 0, tag: str = '',
+                    validity: str = 'DAY') -> Optional[str]:
+        """Place a MIS order. Returns Kotak order number (nOrdNo) or None.
+
+        validity: Kotak Neo order validity. 'DAY' (default) = resting day order
+            — preserves the prior hardcoded behaviour for all existing callers.
+            'IOC' = immediate-or-cancel; used for partial-fill residual market
+            orders so any unfilled remainder is cancelled rather than left resting.
+        """
         if not self.is_authenticated():
             log.error("[%s] place_order: Kotak not authenticated", self.account_id)
             return None
@@ -174,6 +181,7 @@ class KotakClient:
         ot   = _ORDER_TYPE_MAP.get(order_type, 'L')
         ts   = _fyers_to_kotak_symbol(symbol)
         tt   = 'B' if side == 1 else 'S'
+        val  = (validity or 'DAY').upper()
         price   = '0' if ot in ('MKT', 'SL-M') else "{:.2f}".format(round(limit_price, 2))
         trigger = "{:.2f}".format(round(stop_price, 2)) if ot in ('SL', 'SL-M') else '0'
 
@@ -184,7 +192,7 @@ class KotakClient:
                 price              = price,
                 order_type         = ot,
                 quantity           = str(qty),
-                validity           = 'DAY',
+                validity           = val,
                 trading_symbol     = ts,
                 transaction_type   = tt,
                 amo                = 'NO',
@@ -194,8 +202,8 @@ class KotakClient:
                 trigger_price      = trigger,
                 tag                = (tag or 'GFLT')[:20],
             )
-            log.info("[%s] place_order %s qty=%d %s %s → %s",
-                     self.account_id, ts, qty, tt, ot, resp)
+            log.info("[%s] place_order %s qty=%d %s %s %s → %s",
+                     self.account_id, ts, qty, tt, ot, val, resp)
             if not _check_session(resp, self):
                 return None
             if _resp_ok(resp):

@@ -120,6 +120,14 @@ MAX_EXIT_RETRIES      = 5
 SCALE_OUT_ATR_MULT    = 2.0
 SCALE_OUT_PCT         = 0.0
 
+# ── Partial-fill policy (Phase 2.2) ──────────────────────────────────────────
+# Entry partials: how long to wait for the remainder to fill before cancelling
+# the pending qty and accepting the partial as the position (status → OPEN).
+PARTIAL_FILL_TIMEOUT_SECS         = 60
+# SL/exit partials: how many extra IOC-market attempts after the first before a
+# residual is left for manual handling (CRITICAL alert). 1 = one retry.
+PARTIAL_FILL_CRITICAL_MAX_RETRIES = 1
+
 # ── Data integrity tick guards (same thresholds as paper trader) ─────────────
 TICK_INSANE_ENTRY_PCT  = 0.08   # 8% from entry fill
 TICK_INSANE_WHOUSE_PCT = 0.20   # 20% from warehouse prev_close
