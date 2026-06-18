@@ -148,9 +148,13 @@ TOKENS_DIR        = DATA_DIR / 'tokens'              # per-account tokens: {user
 CREDENTIALS_FILE  = DATA_DIR / 'credentials.json'   # legacy single-account creds
 ACCOUNTS_FILE     = DATA_DIR / 'accounts.json'       # multi-account config
 LIVE_STATE_FILE   = DATA_DIR / 'live_state.json'
+RECON_DB_FILE     = DATA_DIR / 'reconciliation.db'   # SQLite audit log for position reconciliation (Phase 2.1)
 TRADES_DIR        = DATA_DIR / 'trades'
 DAILY_SUMMARY_CSV = DATA_DIR / 'daily_summary.csv'
 LOG_DIR           = DATA_DIR / 'logs'
+
+# Position reconciliation (Phase 2.1)
+RECON_PERIODIC_SECS = 300   # cadence of PERIODIC reconcile inside the poll loop (5 min)
 
 DATA_DIR.mkdir(exist_ok=True)
 TOKENS_DIR.mkdir(exist_ok=True)

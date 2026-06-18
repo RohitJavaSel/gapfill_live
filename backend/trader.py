@@ -43,6 +43,7 @@ import pytz
 
 from . import config
 from .account_pool import get_pool
+from .reconciliation import Reconciler
 from .fyers_client import SIDE_BUY, SIDE_SELL, ORDER_TYPE_MARKET, ORDER_TYPE_SL_M, ORDER_TYPE_LIMIT
 from .strategy import scan_picks, update_trail
 
@@ -141,8 +142,17 @@ class LiveTrader:
         self.last_login_check_time: float = 0.0
         self.consecutive_login_failures: int = 0
         self.login_backoff_until: float = 0.0
-        
+
+        # ── Reconciliation (Phase 2.1) ─────────────────────────────────────────
+        # recon_state gates ORDER PLACEMENT only — orthogonal to the trading
+        # state machine. 'READY' allows entries; 'RECON_FAILED' blocks them until
+        # a successful STARTUP/MANUAL reconcile (fail-safe, not fail-dead).
+        self.recon_state: str = 'READY'
+        self._last_reconcile: float = 0.0
+        self._startup_recon_done: bool = False
+
         self._load_state()
+        self.reconciler = Reconciler(get_pool(), self, log)
 
     # ── State persistence ─────────────────────────────────────────────────────
     def _save_state(self):
@@ -161,6 +171,7 @@ class LiveTrader:
                     'last_trades_written_date': self.last_trades_written_date,
                     'auto_mode':            self.auto_mode,
                     'last_auto_login_date': self.last_auto_login_date,
+                    'recon_state':          self.recon_state,
                 }
                 # Serialise while holding the lock so we never snapshot a dict
                 # that another thread is structurally mutating.
@@ -189,6 +200,7 @@ class LiveTrader:
             self.last_trades_written_date = d.get('last_trades_written_date')
             self.auto_mode            = d.get('auto_mode', False)
             self.last_auto_login_date = d.get('last_auto_login_date')
+            self.recon_state          = d.get('recon_state', 'READY')
             total_pos = len(self.positions)
             total_cl  = sum(len(v) for v in self.closed_today.values())
             log.info("Restored live state: %s, %d symbols, %d closed",
@@ -366,6 +378,10 @@ class LiveTrader:
             self._check_circuit_breaker()
             self._check_per_stock_caps()
             self._maybe_finalize_eod()
+            # Phase 2.1: periodic position reconciliation (every RECON_PERIODIC_SECS)
+            if time.time() - self._last_reconcile >= config.RECON_PERIODIC_SECS:
+                self._run_reconcile('PERIODIC')
+                self._last_reconcile = time.time()
 
     def _has_active_legs(self) -> bool:
         """True if any leg is still pending entry, open, or closing."""
@@ -391,6 +407,26 @@ class LiveTrader:
         self._eod_write_pending = False
         self._save_state()
 
+    # ── Reconciliation driver (Phase 2.1) ─────────────────────────────────────
+    def _run_reconcile(self, trigger: str):
+        """Run a reconcile, update the order gate (recon_state), never raise.
+
+        recon_state flips only on the gating triggers STARTUP/MANUAL; PERIODIC and
+        POST_ORDER are monitoring runs that correct + audit but never block trading."""
+        report = None
+        try:
+            report = self.reconciler.reconcile(trigger)
+        except Exception as e:
+            log.error("reconcile(%s) failed: %s", trigger, e)
+        if trigger in ('STARTUP', 'MANUAL'):
+            new_state = 'READY' if (report and report.ok) else 'RECON_FAILED'
+            if new_state != self.recon_state:
+                log.warning("recon_state %s -> %s (trigger=%s)",
+                            self.recon_state, new_state, trigger)
+            self.recon_state = new_state
+            self._save_state()
+        return report
+
     # ── Force scan ────────────────────────────────────────────────────────────
     def force_scan(self):
         today = datetime.now(IST).date().isoformat()
@@ -409,6 +445,17 @@ class LiveTrader:
             return
         if exec_client is None:
             log.error("force_scan: no execution (Kotak) authenticated")
+            return
+
+        # Phase 2.1: mandatory STARTUP reconcile before the first scan/orders.
+        if not self._startup_recon_done:
+            self._run_reconcile('STARTUP')
+            self._startup_recon_done = True
+        if self.recon_state == 'RECON_FAILED':
+            log.error("force_scan aborted: recon_state=RECON_FAILED — new orders blocked. "
+                      "Run a MANUAL reconcile to recover.")
+            self.state = 'WAITING'
+            self._save_state()
             return
 
         log.info("=== LIVE SCAN at %s ===", datetime.now(IST).strftime('%H:%M:%S'))
@@ -436,6 +483,10 @@ class LiveTrader:
     # ── Entry order fan-out ───────────────────────────────────────────────────
     def _place_entry_orders(self, picks: list, exec_cl, data_client):
         """Place entry limit orders using the single execution client."""
+        # Phase 2.1 order gate: never place new entries while reconciliation is failed.
+        if self.recon_state == 'RECON_FAILED':
+            log.error("_place_entry_orders blocked: recon_state=RECON_FAILED — no entries placed")
+            return
         now = datetime.now(IST).isoformat(timespec='seconds')
         
         success_count = 0
@@ -662,6 +713,9 @@ class LiveTrader:
             # self._place_broker_sl(fyers_sym, username, init_sl)
 
         self._save_state()
+        # Phase 2.1: after fills confirm, verify they landed on the broker side.
+        if filled:
+            self._run_reconcile('POST_ORDER')
 
     # ── Broker-side protective stop ───────────────────────────────────────────
     def _place_broker_sl(self, fyers_sym: str, leg_key: str, trigger: float):
