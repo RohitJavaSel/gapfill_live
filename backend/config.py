@@ -164,6 +164,19 @@ LOG_DIR           = DATA_DIR / 'logs'
 # Position reconciliation (Phase 2.1)
 RECON_PERIODIC_SECS = 300   # cadence of PERIODIC reconcile inside the poll loop (5 min)
 
+# ── Untracked position recovery (Phase 2.3) ──────────────────────────────────
+# What to do with BROKER_ONLY positions (broker holds them, the bot doesn't):
+#   'IGNORE' (default) = log + audit only (backward-compatible with 2.1)
+#   'ADOPT'            = take ownership: add a local OPEN leg + place a protective SL
+#   'CLOSE'            = flatten immediately via an IOC market order
+UNTRACKED_POSITION_POLICY   = os.getenv('UNTRACKED_POSITION_POLICY', 'IGNORE')
+# Qty sanity vs TYPICAL POSITION SIZE (GapFill is equity-share-based; there is no
+# F&O lot size). typical_qty = PER_TRADE_RS / price; reject if the untracked qty
+# exceeds this multiple of it (guards against adopting a position clearly not ours).
+UNTRACKED_QTY_SANITY_MULT   = 5
+# ADOPT uses the existing ATR-based SL formula (entry ∓ INIT_ATR_MULT*atr).
+UNTRACKED_ADOPT_SL_USES_ATR = True
+
 DATA_DIR.mkdir(exist_ok=True)
 TOKENS_DIR.mkdir(exist_ok=True)
 TRADES_DIR.mkdir(exist_ok=True)

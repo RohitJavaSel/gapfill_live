@@ -12,11 +12,23 @@ which imports pyotp — conftest.py stubs pyotp so the import succeeds in CI.
 import json
 import logging
 import sqlite3
+import sys
 import threading
 
 import pytest
 
 from backend.reconciliation import Reconciler, _parse_broker_position
+from backend import config
+from backend.fyers_client import SIDE_SELL
+
+# Phase 2.3 deps: a deterministic scan universe + a stub compute_atr (avoid
+# importing the real strategy module / its data deps in tests).
+import types as _types
+import backend.universe as _universe
+_universe.get_active_universe = lambda: ['SBIN.NS', 'RELIANCE.NS', 'TCS.NS', 'BPCL.NS']
+_strat = _types.ModuleType('backend.strategy')
+_strat.compute_atr = lambda fysym, period=14: 2.0
+sys.modules['backend.strategy'] = _strat
 
 log = logging.getLogger("test.recon")
 
@@ -29,6 +41,9 @@ class FakeKotak:
         self._authed = authed
         self.place_order_calls = 0
         self.modify_order_calls = 0
+        self.placed = []                 # recorded order placements (incl validity)
+        self.cancelled = []
+        self.place_should_fail = False   # when True, place_order returns None
 
     def is_authenticated(self):
         return self._authed
@@ -36,10 +51,17 @@ class FakeKotak:
     def get_positions(self):
         return list(self._positions)
 
-    # these must NEVER be called by the reconciler
-    def place_order(self, *a, **k):
+    # Under IGNORE policy this is never called (2.1 tests assert place_order_calls==0).
+    # Phase 2.3 ADOPT/CLOSE legitimately place SL / IOC-market orders.
+    def place_order(self, symbol, qty, side, order_type, stop_price=0,
+                    limit_price=0, tag='', validity='DAY'):
         self.place_order_calls += 1
-        return "SHOULD_NOT_HAPPEN"
+        self.placed.append({'symbol': symbol, 'qty': qty, 'side': side, 'order_type': order_type,
+                            'stop_price': stop_price, 'tag': tag, 'validity': validity})
+        return None if self.place_should_fail else f"ORD{self.place_order_calls}"
+
+    def cancel_order(self, oid):
+        self.cancelled.append(str(oid)); return True
 
     def modify_order(self, *a, **k):
         self.modify_order_calls += 1
@@ -76,11 +98,14 @@ def _pos(fysym, direction, legs):
             "init_sl": 0.0, "trail_sl": 0.0, "legs": legs}
 
 
-def _row(sym, qty, side="B", prod="MIS"):
-    """Kotak-Neo-ish position row with buy/sell qty fields."""
+def _row(sym, qty, side="B", prod="MIS", price=100.0):
+    """Kotak-Neo-ish position row with buy/sell qty + avg price fields."""
+    base = {"trdSym": sym, "prod": prod, "avgPrc": str(price)}
     if side == "B":
-        return {"trdSym": sym, "prod": prod, "flBuyQty": str(qty), "flSellQty": "0"}
-    return {"trdSym": sym, "prod": prod, "flBuyQty": "0", "flSellQty": str(qty)}
+        base.update(flBuyQty=str(qty), flSellQty="0")
+    else:
+        base.update(flBuyQty="0", flSellQty=str(qty))
+    return base
 
 
 @pytest.fixture
@@ -206,6 +231,7 @@ def test_c6_startup_keeps_prior_stale_pending_not_closed(db_path):
 
 
 def test_d_broker_only_no_write(db_path):
+    config.UNTRACKED_POSITION_POLICY = 'IGNORE'      # explicit: order-independent
     legs = {"A": _leg(750)}
     trader = FakeTrader({"NSE:SBIN-EQ": _pos("NSE:SBIN-EQ", "LONG", legs)})
     kotak = FakeKotak("A", [_row("SBIN-EQ", 750, "B"), _row("RELIANCE-EQ", 500, "B")])
@@ -348,6 +374,142 @@ def test_l_migration_adds_stale_column_to_legacy_db(db_path):
     assert "stale_pending_count" in cols
     rec.reconcile("PERIODIC")                       # write path uses the new column
     assert _runs(db_path)[-1]["matched_count"] == 1
+
+
+# ── Phase 2.3: untracked-position recovery (BROKER_ONLY policy) ───────────────
+def _bo_setup(db_path, ksym='SBIN-EQ', qty=750, price=100.0, authed=True, side='B'):
+    """One BROKER_ONLY position, no local legs."""
+    trader = FakeTrader({})
+    kotak = FakeKotak('A', [_row(ksym, qty, side, price=price)], authed=authed)
+    rec = Reconciler(FakePool([('A', kotak)]), trader, log, db_path=db_path)
+    return trader, kotak, rec
+
+
+def test_m_ignore_broker_only_no_action(db_path):
+    config.UNTRACKED_POSITION_POLICY = 'IGNORE'
+    trader, kotak, rec = _bo_setup(db_path)
+    rep = rec.reconcile('PERIODIC')
+    assert rep.broker_only == 1 and rep.adopted == 0 and rep.closed == 0
+    assert trader.positions == {}                    # no DB write
+    assert kotak.place_order_calls == 0              # no order placed
+
+
+def test_n_adopt_valid_creates_leg_and_sl(db_path):
+    config.UNTRACKED_POSITION_POLICY = 'ADOPT'
+    trader, kotak, rec = _bo_setup(db_path, qty=750, price=100.0)
+    rep = rec.reconcile('PERIODIC')
+    assert rep.adopted == 1 and rep.broker_only == 1
+    leg = trader.positions['NSE:SBIN-EQ']['legs']['A']
+    assert leg['status'] == 'OPEN' and leg['reconciliation_status'] == 'ADOPTED'
+    assert leg['qty'] == 750 and leg['filled_qty'] == 750 and leg['sl_order_id']
+    sl = [p for p in kotak.placed if p['tag'] == 'ADOPT_SL']
+    assert len(sl) == 1 and sl[0]['stop_price'] > 0   # protective SL placed
+    # ATR=2, INIT_ATR_MULT=4, entry 100, LONG → SL = 100 - 8 = 92
+    assert abs(sl[0]['stop_price'] - 92.0) < 1e-6
+
+
+def test_o_adopt_not_in_universe_skipped(db_path):
+    config.UNTRACKED_POSITION_POLICY = 'ADOPT'
+    trader, kotak, rec = _bo_setup(db_path, ksym='ZZZZ-EQ', qty=750)
+    rep = rec.reconcile('PERIODIC')
+    assert rep.skipped_unsafe == 1 and rep.adopted == 0
+    assert trader.positions == {} and kotak.place_order_calls == 0
+
+
+def test_p_adopt_qty_exceeds_sanity_skipped(db_path):
+    config.UNTRACKED_POSITION_POLICY = 'ADOPT'
+    # price 100 → typical = PER_TRADE_RS/100; cap = 5×typical. qty far above → skip.
+    huge = int(config.UNTRACKED_QTY_SANITY_MULT * (config.PER_TRADE_RS / 100.0)) + 1000
+    trader, kotak, rec = _bo_setup(db_path, qty=huge, price=100.0)
+    rep = rec.reconcile('PERIODIC')
+    assert rep.skipped_unsafe == 1 and rep.adopted == 0
+    assert trader.positions == {}
+
+
+def test_q_adopt_sl_placement_fails_no_leg(db_path):
+    config.UNTRACKED_POSITION_POLICY = 'ADOPT'
+    trader, kotak, rec = _bo_setup(db_path, qty=750)
+    kotak.place_should_fail = True                   # SL order rejected
+    crit = _CritCapture(); logging.getLogger("test.recon").addHandler(crit)
+    try:
+        rep = rec.reconcile('PERIODIC')
+    finally:
+        logging.getLogger("test.recon").removeHandler(crit)
+    assert rep.adopted == 0
+    assert trader.positions == {}                    # NO half-ownership
+    assert crit.fired
+
+
+def test_r_close_valid_places_ioc(db_path):
+    config.UNTRACKED_POSITION_POLICY = 'CLOSE'
+    trader, kotak, rec = _bo_setup(db_path, qty=750, price=100.0)
+    rep = rec.reconcile('PERIODIC')
+    assert rep.broker_only == 1 and rep.closed == 1 and rep.adopted == 0
+    assert trader.positions == {}                    # fire-and-forget, no local state
+    ioc = [p for p in kotak.placed if p['validity'] == 'IOC']
+    assert len(ioc) == 1 and ioc[0]['tag'] == 'RECON_CLOSE' and ioc[0]['side'] == SIDE_SELL
+
+
+def test_s_close_fails_critical(db_path):
+    config.UNTRACKED_POSITION_POLICY = 'CLOSE'
+    trader, kotak, rec = _bo_setup(db_path, qty=750)
+    kotak.place_should_fail = True
+    crit = _CritCapture(); logging.getLogger("test.recon").addHandler(crit)
+    try:
+        rep = rec.reconcile('PERIODIC')
+    finally:
+        logging.getLogger("test.recon").removeHandler(crit)
+    assert rep.closed == 0 and crit.fired
+
+
+def test_t_adopt_idempotent_then_matched(db_path):
+    config.UNTRACKED_POSITION_POLICY = 'ADOPT'
+    trader, kotak, rec = _bo_setup(db_path, qty=750, price=100.0)
+    r1 = rec.reconcile('PERIODIC')
+    assert r1.adopted == 1
+    r2 = rec.reconcile('PERIODIC')                   # leg now exists + broker still has it
+    assert r2.adopted == 0 and r2.broker_only == 0 and r2.matched == 1
+    assert trader.positions['NSE:SBIN-EQ']['legs']['A']['reconciliation_status'] == 'VERIFIED'
+
+
+def test_u_multi_bucket_independent(db_path):
+    config.UNTRACKED_POSITION_POLICY = 'IGNORE'
+    # 3 matched (local+broker agree), 1 db_only (local OPEN, broker absent → first
+    # sight = stale_pending under 2.1 hardening), 2 broker_only (broker extra).
+    positions = {}
+    broker_rows = []
+    for s in ('SBIN', 'RELIANCE', 'TCS'):
+        positions[f'NSE:{s}-EQ'] = _pos(f'NSE:{s}-EQ', 'LONG', {'A': _leg(100)})
+        broker_rows.append(_row(f'{s}-EQ', 100, 'B'))
+    positions['NSE:BPCL-EQ'] = _pos('NSE:BPCL-EQ', 'LONG', {'A': _leg(100)})  # db_only
+    broker_rows.append(_row('IOC-EQ', 200, 'B'))      # broker_only #1
+    broker_rows.append(_row('MGL-EQ', 300, 'B'))      # broker_only #2
+    trader = FakeTrader(positions)
+    kotak = FakeKotak('A', broker_rows)
+    rec = Reconciler(FakePool([('A', kotak)]), trader, log, db_path=db_path)
+    rep = rec.reconcile('PERIODIC')
+    assert rep.matched == 3
+    assert rep.broker_only == 2
+    assert rep.stale_pending == 1                     # the db_only leg, first sighting
+    assert rep.adopted == 0 and rep.closed == 0       # IGNORE
+
+
+def test_v_audit_row_adopted_count(db_path):
+    config.UNTRACKED_POSITION_POLICY = 'ADOPT'
+    trader, kotak, rec = _bo_setup(db_path, qty=750, price=100.0)
+    rec.reconcile('PERIODIC')
+    row = _runs(db_path)[-1]
+    assert row['adopted_count'] == 1 and row['broker_only_count'] == 1
+    assert row['closed_count'] == 0 and row['skipped_unsafe_count'] == 0
+    print("AUDIT ROW (adopt):", json.dumps(row))
+
+
+class _CritCapture(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.CRITICAL); self.fired = False
+    def emit(self, record):
+        if record.levelno >= logging.CRITICAL:
+            self.fired = True
 
 
 def test_parser_aliases_and_mis_filter():

@@ -57,6 +57,9 @@ class ReconciliationReport:
     db_only: int = 0
     stale_pending: int = 0
     broker_only: int = 0
+    adopted: int = 0          # BROKER_ONLY positions taken over (policy=ADOPT)
+    closed: int = 0           # BROKER_ONLY positions flattened (policy=CLOSE)
+    skipped_unsafe: int = 0   # BROKER_ONLY positions that failed a safety guard
     errors: List[str] = field(default_factory=list)
     run_id: Optional[int] = None
 
@@ -69,6 +72,19 @@ _PROD_KEYS = ('prod', 'product', 'prodType', 'productType')
 _BUY_QTY_KEYS = ('flBuyQty', 'buyQty', 'cfBuyQty', 'fillBuyQty')
 _SELL_QTY_KEYS = ('flSellQty', 'sellQty', 'cfSellQty', 'fillSellQty')
 _NET_QTY_KEYS = ('netQty', 'net_quantity', 'qty')
+_AVG_PRICE_KEYS = ('avgPrc', 'netPrc', 'buyAvgPrc', 'sellAvgPrc', 'avgPrice', 'avg')
+
+
+def _broker_avg_price(row: dict) -> float:
+    """Best-effort average traded price for a broker position row (defensive keys)."""
+    for k in _AVG_PRICE_KEYS:
+        try:
+            v = float(row.get(k))
+            if v > 0:
+                return v
+        except (TypeError, ValueError):
+            continue
+    return 0.0
 
 
 def _first(row: dict, keys) -> Optional[str]:
@@ -145,13 +161,20 @@ class Reconciler:
                     db_only_count      INTEGER DEFAULT 0,
                     broker_only_count  INTEGER DEFAULT 0,
                     stale_pending_count INTEGER DEFAULT 0,
+                    adopted_count      INTEGER DEFAULT 0,
+                    closed_count       INTEGER DEFAULT 0,
+                    skipped_unsafe_count INTEGER DEFAULT 0,
                     errors             TEXT
                 )
                 """
             )
-            # Idempotent migration for DBs created before stale_pending_count existed.
-            self._ensure_columns(conn, 'reconciliation_runs',
-                                 {'stale_pending_count': 'INTEGER DEFAULT 0'})
+            # Idempotent migrations for DBs created before these columns existed.
+            self._ensure_columns(conn, 'reconciliation_runs', {
+                'stale_pending_count':  'INTEGER DEFAULT 0',
+                'adopted_count':        'INTEGER DEFAULT 0',
+                'closed_count':         'INTEGER DEFAULT 0',
+                'skipped_unsafe_count': 'INTEGER DEFAULT 0',
+            })
             conn.commit()
 
     def _record_run_start(self, trigger: str) -> int:
@@ -168,10 +191,12 @@ class Reconciler:
             conn.execute(
                 """UPDATE reconciliation_runs
                    SET completed_at=?, matched_count=?, qty_mismatch_count=?,
-                       db_only_count=?, broker_only_count=?, stale_pending_count=?, errors=?
+                       db_only_count=?, broker_only_count=?, stale_pending_count=?,
+                       adopted_count=?, closed_count=?, skipped_unsafe_count=?, errors=?
                    WHERE id=?""",
                 (_now(), rep.matched, rep.qty_mismatch, rep.db_only, rep.broker_only,
-                 rep.stale_pending, json.dumps(rep.errors) if rep.errors else None, run_id),
+                 rep.stale_pending, rep.adopted, rep.closed, rep.skipped_unsafe,
+                 json.dumps(rep.errors) if rep.errors else None, run_id),
             )
             conn.commit()
 
@@ -199,8 +224,9 @@ class Reconciler:
             self._record_run_complete(run_id, rep)
             self.log.info(
                 "[recon] %s done: matched=%d qty_mismatch=%d db_only=%d stale_pending=%d "
-                "broker_only=%d ok=%s", trigger, rep.matched, rep.qty_mismatch, rep.db_only,
-                rep.stale_pending, rep.broker_only, rep.ok)
+                "broker_only=%d adopted=%d closed=%d skipped_unsafe=%d ok=%s",
+                trigger, rep.matched, rep.qty_mismatch, rep.db_only, rep.stale_pending,
+                rep.broker_only, rep.adopted, rep.closed, rep.skipped_unsafe, rep.ok)
             return rep
         except Exception as e:  # unexpected — record + re-raise (caller wraps)
             self._record_run_error(run_id, f"{type(e).__name__}: {e}")
@@ -231,7 +257,9 @@ class Reconciler:
             return changed
 
         # Build the broker's MIS net-qty map: kotak_symbol → signed net qty.
+        # broker_rows keeps the raw row per symbol (for avg price on adoption).
         broker_map = {}
+        broker_rows = {}
         for row in (broker.get_positions() or []):
             parsed = _parse_broker_position(row)
             if not parsed:
@@ -242,6 +270,7 @@ class Reconciler:
             if net == 0:
                 continue
             broker_map[ksym] = broker_map.get(ksym, 0) + net
+            broker_rows[ksym] = row
 
         # Compare each local OPEN leg against the broker map.
         for fysym, pos, leg in self._open_legs(account_id):
@@ -283,14 +312,156 @@ class Reconciler:
                 rep.qty_mismatch += 1
             changed = True
 
-        # Whatever MIS positions remain in broker_map are BROKER_ONLY.
+        # Whatever MIS positions remain in broker_map are BROKER_ONLY → apply the
+        # configured untracked-position policy (read per-run so config can change).
+        policy = (getattr(config, 'UNTRACKED_POSITION_POLICY', 'IGNORE') or 'IGNORE').upper()
         for ksym, bnet in broker_map.items():
             rep.broker_only += 1
-            self.log.warning(
-                "[%s] recon BROKER_ONLY %s net=%d — broker holds a position the bot "
-                "doesn't track; NO action (Phase 2.3 take-over)", account_id, ksym, bnet)
+            changed |= self._handle_broker_only(
+                account_id, broker, ksym, bnet, broker_rows.get(ksym, {}), policy, rep)
 
         return changed
+
+    # ── BROKER_ONLY policy (Phase 2.3) ────────────────────────────────────────
+    def _handle_broker_only(self, account_id, broker, ksym, bnet, row, policy, rep) -> bool:
+        """Apply IGNORE / ADOPT / CLOSE to a broker-only position. Returns True if
+        local trader state was mutated (ADOPT). Never raises."""
+        direction = 'LONG' if bnet > 0 else ('SHORT' if bnet < 0 else None)
+        qty = abs(bnet)
+        fysym = f"NSE:{ksym}"          # 'SBIN-EQ' → 'NSE:SBIN-EQ'
+        self.log.warning("[%s] recon BROKER_ONLY %s net=%d (policy=%s)",
+                         account_id, ksym, bnet, policy)
+
+        if policy == 'IGNORE':
+            return False               # log + audit only (backward-compatible with 2.1)
+
+        ok, why = self._untracked_guards(fysym, ksym, qty, direction, row)
+        if not ok:
+            rep.skipped_unsafe += 1
+            self.log.warning("[%s] recon BROKER_ONLY %s skipped (unsafe): %s", account_id, ksym, why)
+            return False
+
+        if policy == 'ADOPT':
+            return self._adopt_untracked(account_id, broker, fysym, ksym, qty, direction, row, rep)
+        if policy == 'CLOSE':
+            return self._close_untracked(account_id, broker, fysym, ksym, qty, direction, rep)
+        self.log.warning("[%s] unknown UNTRACKED_POSITION_POLICY=%s — treating as IGNORE",
+                         account_id, policy)
+        return False
+
+    def _untracked_guards(self, fysym, ksym, qty, direction, row):
+        """Safety guards (all must pass before ADOPT/CLOSE acts). Returns (ok, why)."""
+        # (a) symbol must be in our scan universe
+        try:
+            from .universe import get_active_universe, to_fyers_symbol
+            universe = {to_fyers_symbol(s) for s in get_active_universe()}
+        except Exception as e:  # noqa: BLE001
+            return False, f"universe lookup failed: {e}"
+        if fysym not in universe:
+            return False, f"{ksym} not in scan universe"
+
+        # (c) direction must be unambiguous (zero/None net = bad data)
+        if direction not in ('LONG', 'SHORT'):
+            return False, "ambiguous direction (net qty zero/unclear)"
+
+        # (b) qty sanity vs TYPICAL POSITION SIZE (no F&O lot size in GapFill —
+        #     equity share-based; typical_qty = PER_TRADE_RS / price)
+        price = _broker_avg_price(row)
+        if price <= 0:
+            return False, "no broker avg price → cannot size typical position"
+        typical = config.PER_TRADE_RS / price
+        if typical <= 0:
+            return False, "typical position size computed as <= 0"
+        if qty > config.UNTRACKED_QTY_SANITY_MULT * typical:
+            return False, (f"qty {qty} > {config.UNTRACKED_QTY_SANITY_MULT}x typical "
+                           f"{typical:.0f} (qty sanity vs typical position size)")
+
+        # (d) direction-vs-strategy-context guard DEFERRED for v1: gap-fade
+        #     direction depends on time-of-day gap context not available at
+        #     reconcile time. Documented; no follow-up needed for v1.
+        return True, ''
+
+    def _compute_adopt_sl(self, fysym, direction, entry):
+        """Conservative SL for an adopted position, reusing GapFill's existing
+        ATR-based formula (entry ∓ INIT_ATR_MULT*atr; trader.py / strategy.py).
+        Returns (sl_price, atr) or (None, None) if ATR unavailable."""
+        if not getattr(config, 'UNTRACKED_ADOPT_SL_USES_ATR', True):
+            return None, None          # only ATR-based SL is defined for v1
+        if entry <= 0:
+            return None, None
+        try:
+            from .strategy import compute_atr
+            atr = compute_atr(fysym, config.ATR_PERIOD)
+        except Exception as e:  # noqa: BLE001
+            self.log.warning("compute_atr(%s) failed: %s", fysym, e)
+            return None, None
+        if not atr or atr <= 0:
+            return None, None
+        if direction == 'LONG':
+            sl = round(entry - config.INIT_ATR_MULT * atr, 2)
+        else:
+            sl = round(entry + config.INIT_ATR_MULT * atr, 2)
+        return sl, atr
+
+    def _adopt_untracked(self, account_id, broker, fysym, ksym, qty, direction, row, rep) -> bool:
+        """Take ownership: place a protective SL, then (only on SL success) add a
+        local OPEN leg. We never own a position we can't protect."""
+        from .fyers_client import SIDE_BUY, SIDE_SELL, ORDER_TYPE_SL_M
+        entry = _broker_avg_price(row)
+        sl_price, atr = self._compute_adopt_sl(fysym, direction, entry)
+        if sl_price is None:
+            self.log.critical("[%s] ADOPT %s: cannot compute ATR-based SL — NOT adopting "
+                              "(refusing to own an unprotected position)", account_id, ksym)
+            rep.skipped_unsafe += 1
+            return False
+
+        sl_side = SIDE_SELL if direction == 'LONG' else SIDE_BUY
+        sl_oid = broker.place_order(fysym, qty, sl_side, ORDER_TYPE_SL_M,
+                                    stop_price=sl_price, tag='ADOPT_SL')
+        if not sl_oid:
+            self.log.critical("[%s] ADOPT %s: protective SL placement FAILED — NOT adopting "
+                              "(no half-ownership of an unprotected position)", account_id, ksym)
+            return False
+
+        now = _now()
+        leg = {
+            'username': account_id, 'label': 'ADOPTED', 'qty': qty, 'status': 'OPEN',
+            'entry_order_id': None, 'entry_fill': round(entry, 2),
+            'sl_order_id': sl_oid, 'exit_order_id': None, 'exit_reason': None,
+            'cost_buy': 0.0, 'unrealized': 0.0,
+            'ordered_qty': qty, 'filled_qty': qty, 'avg_fill_price': round(entry, 2),
+            'partial_fill_count': 0, 'first_fill_at': now, 'last_fill_at': now,
+            'partial_started_at': None,
+            'reconciliation_status': 'ADOPTED', 'last_reconciled_at': now,
+        }
+        pos = self.trader.positions.get(fysym) or {
+            'ns_symbol': ksym.replace('-EQ', ''), 'fyers_symbol': fysym,
+            'direction': direction, 'atr': atr, 'init_sl': sl_price, 'trail_sl': sl_price,
+            'watermark': entry, 'entry': entry, 'last_price': entry, 'entry_ref': entry,
+            'gap_pct': 0.0, 'opened_at': now, 'legs': {},
+        }
+        pos['legs'][account_id] = leg
+        self.trader.positions[fysym] = pos
+        rep.adopted += 1
+        self.log.warning("[%s] ADOPTED untracked %s %s qty=%d @ %.2f SL=%.2f (sl_oid=%s)",
+                         account_id, ksym, direction, qty, entry, sl_price, sl_oid)
+        return True
+
+    def _close_untracked(self, account_id, broker, fysym, ksym, qty, direction, rep) -> bool:
+        """Flatten immediately with an IOC market order (Phase 2.2 mechanism).
+        Fire-and-forget — nothing is added to local state."""
+        from .fyers_client import SIDE_BUY, SIDE_SELL, ORDER_TYPE_MARKET
+        close_side = SIDE_SELL if direction == 'LONG' else SIDE_BUY   # opposite of the holding
+        oid = broker.place_order(fysym, qty, close_side, ORDER_TYPE_MARKET,
+                                 tag='RECON_CLOSE', validity='IOC')
+        if oid:
+            rep.closed += 1
+            self.log.info("[%s] CLOSED untracked %s %s qty=%d via IOC market (oid=%s)",
+                         account_id, ksym, direction, qty, oid)
+        else:
+            self.log.critical("[%s] CLOSE untracked %s FAILED — IOC order not placed; "
+                              "MANUAL ACTION REQUIRED (broker still holds %d)", account_id, ksym, qty)
+        return False   # CLOSE never mutates local state
 
     def _handle_db_only(self, account_id, fysym, pos, leg, trigger, rep) -> bool:
         """Local OPEN but broker shows no MIS position. Confirm over TWO consecutive
