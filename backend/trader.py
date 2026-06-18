@@ -360,6 +360,7 @@ class LiveTrader:
             if data_client and hasattr(data_client, 'force_resubscribe'):
                 data_client.force_resubscribe()
             self._check_pending_fills()
+            self._check_entry_partial_timeouts()
             self._check_broker_sl_fills()
             self._check_exit_fills()
             self._retry_pending_exits()
@@ -504,6 +505,14 @@ class LiveTrader:
                 'cost_buy':       0.0,
                 'unrealized':     0.0,
                 'scale_out_done': False,
+                # ── Partial-fill tracking (Phase 2.2) ──
+                'ordered_qty':        qty,    # what was placed
+                'filled_qty':         0,      # cumulative actual fills
+                'avg_fill_price':     None,   # broker VWAP across partials
+                'partial_fill_count': 0,      # how many partial fills observed
+                'first_fill_at':      None,
+                'last_fill_at':       None,
+                'partial_started_at': None,   # entry-partial timeout anchor (epoch)
             }
             pos['legs'][username] = leg
 
@@ -581,6 +590,22 @@ class LiveTrader:
                               username, oid, fyers_sym, rej_rsn)
                     filled.append((oid, username, fyers_sym, None, 0))
             elif status == 6:  # OPEN/PENDING
+                ordered = int(ref.get('qty', 0))
+                # Partial fill while the order is still working → PARTIAL_FILL.
+                # Don't chase a partially-filled order; the timeout sweep resolves it.
+                if 0 < filled_qty < ordered:
+                    pos = self.positions.get(fyers_sym, {})
+                    leg = pos.get('legs', {}).get(username)
+                    if leg is not None:
+                        fp = float(o.get('tradedPrice', 0)) or leg.get('avg_fill_price') or pos.get('entry', 0)
+                        self._apply_fill_progress(leg, ordered, filled_qty, fp, completing=False)
+                        if leg.get('status') != 'PARTIAL_FILL':
+                            leg['status'] = 'PARTIAL_FILL'
+                            leg['partial_started_at'] = time.time()
+                            log.warning("[%s] Entry PARTIAL_FILL: %s %d of %d @ %.2f (order %s)",
+                                        username, fyers_sym, filled_qty, ordered, fp, oid)
+                        self._save_state()
+                    continue
                 # 5-second LTP chaser
                 now_ts = time.time()
                 created_at = ref.get('created_at', ref.get('last_modify_time', now_ts))
@@ -628,39 +653,164 @@ class LiveTrader:
                 leg['status'] = 'FAILED'
                 continue
 
-            # For partial fills, update the leg qty to what actually filled
-            if actual_qty > 0 and actual_qty != leg['qty']:
-                log.info("[%s] Adjusting %s qty from %d to %d (partial fill)",
-                         username, pos['ns_symbol'], leg['qty'], actual_qty)
-                leg['qty'] = actual_qty
+            qty = actual_qty if actual_qty > 0 else int(leg.get('qty', 0))
+            ordered = int(leg.get('ordered_qty') or qty)
+            # Record cumulative fill progress (counts the completing fill only if
+            # the leg had already been seen partial). Then open the leg.
+            self._apply_fill_progress(leg, ordered, qty, fill_price, completing=True)
+            self._finalize_open_leg(fyers_sym, username, fill_price, qty)
 
-            # Recompute init_sl from actual fill
-            atr = pos['atr']
-            if pos['direction'] == 'LONG':
-                init_sl = round(fill_price - config.INIT_ATR_MULT * atr, 2)
-            else:
-                init_sl = round(fill_price + config.INIT_ATR_MULT * atr, 2)
+        self._save_state()
 
-            leg['entry_fill'] = round(fill_price, 2)
-            leg['cost_buy']   = _calc_costs(
-                'BUY' if pos['direction'] == 'LONG' else 'SELL',
-                fill_price, leg['qty'])
-            leg['status']     = 'OPEN'
+    # ── Partial-fill helpers (Phase 2.2) ──────────────────────────────────────
+    def _apply_fill_progress(self, leg: dict, ordered: int, filled: int,
+                             avg_price, completing: bool):
+        """Update cumulative fill fields on a leg. partial_fill_count counts each
+        observed partial increase; the COMPLETING fill increments it only if the
+        leg was already partial (so a clean immediate full fill stays count=0)."""
+        now = datetime.now(IST).isoformat(timespec='seconds')
+        if leg.get('ordered_qty') is None:
+            leg['ordered_qty'] = ordered
+        prev = int(leg.get('filled_qty', 0) or 0)
+        increased = filled > prev
+        leg['filled_qty'] = filled
+        if avg_price:
+            leg['avg_fill_price'] = round(float(avg_price), 2)
+        if increased:
+            leg['last_fill_at'] = now
+            if not leg.get('first_fill_at'):
+                leg['first_fill_at'] = now
+            was_partial = (leg.get('status') == 'PARTIAL_FILL'
+                           or int(leg.get('partial_fill_count', 0) or 0) > 0)
+            if (not completing) or was_partial:
+                leg['partial_fill_count'] = int(leg.get('partial_fill_count', 0) or 0) + 1
 
-            # Update shared SL fields only if this is the first fill
-            if not pos.get('_sl_adjusted_for_fill'):
-                pos['init_sl']  = init_sl
-                pos['trail_sl'] = init_sl
-                pos['watermark'] = fill_price
-                pos['_sl_adjusted_for_fill'] = True
-            pos['entry_ref'] = fill_price   # update tick guard ref
+    def _finalize_open_leg(self, fyers_sym: str, leg_key: str, fill_price: float, qty: int):
+        """Move a filled entry leg to OPEN: set entry fields + recompute init_sl.
+        Shared by the full-fill path and the partial-timeout path."""
+        pos = self.positions.get(fyers_sym)
+        if not pos:
+            return
+        leg = pos['legs'].get(leg_key)
+        if not leg:
+            return
+        leg['qty'] = qty
+        atr = pos['atr']
+        if pos['direction'] == 'LONG':
+            init_sl = round(fill_price - config.INIT_ATR_MULT * atr, 2)
+        else:
+            init_sl = round(fill_price + config.INIT_ATR_MULT * atr, 2)
+        leg['entry_fill'] = round(fill_price, 2)
+        leg['cost_buy']   = _calc_costs(
+            'BUY' if pos['direction'] == 'LONG' else 'SELL', fill_price, qty)
+        leg['status']     = 'OPEN'
+        if not pos.get('_sl_adjusted_for_fill'):
+            pos['init_sl']  = init_sl
+            pos['trail_sl'] = init_sl
+            pos['watermark'] = fill_price
+            pos['_sl_adjusted_for_fill'] = True
+        pos['entry_ref'] = fill_price
+        log.info("[%s] Position OPEN: %s %s entry=%.2f init_sl=%.2f qty=%d",
+                 leg.get('username', leg_key), pos['ns_symbol'], pos['direction'],
+                 fill_price, init_sl, qty)
+        self._save_state()
 
-            log.info("[%s] Position OPEN: %s %s entry=%.2f init_sl=%.2f qty=%d",
-                     username, pos['ns_symbol'], pos['direction'],
-                     fill_price, init_sl, leg['qty'])
+    def _check_entry_partial_timeouts(self):
+        """Sweep PARTIAL_FILL entry legs: once a leg has been partially filled for
+        longer than PARTIAL_FILL_TIMEOUT_SECS with no completion, cancel the pending
+        qty and accept the partial as the position (ordered_qty := filled_qty, OPEN).
+        SL/exit logic then runs on the smaller qty."""
+        now = time.time()
+        exec_cl = get_pool().get_execution_client()
+        for fyers_sym, pos in list(self.positions.items()):
+            for leg_key, leg in list(pos.get('legs', {}).items()):
+                if leg.get('status') != 'PARTIAL_FILL':
+                    continue
+                started = leg.get('partial_started_at') or now
+                if now - started < config.PARTIAL_FILL_TIMEOUT_SECS:
+                    continue
+                oid = leg.get('entry_order_id')
+                filled = int(leg.get('filled_qty', 0) or 0)
+                ordered = int(leg.get('ordered_qty') or leg.get('qty', 0))
+                username = leg.get('username', leg_key)
+                if oid and exec_cl:
+                    try:
+                        exec_cl.cancel_order(oid)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("[%s] partial-timeout cancel %s failed: %s", username, oid, e)
+                self.pending_entries.pop(str(oid), None)
+                fill_price = leg.get('avg_fill_price') or pos.get('entry', 0)
+                log.warning("[%s] Entry PARTIAL_FILL timeout: accepting %d of %d for %s; "
+                            "cancelled remainder", username, filled, ordered, fyers_sym)
+                leg['ordered_qty'] = filled
+                if filled > 0:
+                    self._finalize_open_leg(fyers_sym, leg_key, fill_price, filled)
+                else:
+                    leg['status'] = 'FAILED'
+                    self._save_state()
 
-            # self._place_broker_sl(fyers_sym, username, init_sl)
+    def _handle_critical_partial(self, fyers_sym: str, leg_key: str, leg: dict,
+                                 reason: str, resting_order_id, already_filled: int,
+                                 fill_price: float):
+        """SL/exit partial fill → cancel any resting remainder, then IOC-MARKET the
+        pending qty. Retry up to PARTIAL_FILL_CRITICAL_MAX_RETRIES; if a residual
+        still remains, record what exited and leave the rest as PARTIAL_FILL_EXIT
+        with a CRITICAL alert for manual handling. Never loops indefinitely."""
+        pos = self.positions.get(fyers_sym)
+        if not pos:
+            return
+        exec_cl = get_pool().get_execution_client()
+        username = leg.get('username', leg_key)
+        ordered = int(leg.get('qty', 0))
+        exit_side = SIDE_SELL if pos['direction'] == 'LONG' else SIDE_BUY
 
+        # 1. cancel the resting remainder of the SL/exit order (if still live)
+        if resting_order_id and exec_cl:
+            try:
+                exec_cl.cancel_order(resting_order_id)
+            except Exception as e:  # noqa: BLE001
+                log.warning("[%s] %s partial: cancel %s failed: %s", username, reason, resting_order_id, e)
+        leg['sl_order_id'] = None
+        leg['exit_order_id'] = None
+
+        # 2. IOC-market the remainder, retry-once, never loop
+        fills = []
+        if already_filled > 0 and fill_price:
+            fills.append((already_filled, float(fill_price)))
+        pending = ordered - already_filled
+        attempts = 0
+        while pending > 0 and attempts <= config.PARTIAL_FILL_CRITICAL_MAX_RETRIES:
+            attempts += 1
+            ioc_oid = (exec_cl.place_order(fyers_sym, pending, exit_side, ORDER_TYPE_MARKET,
+                                           tag=f'{reason}_IOC', validity='IOC')
+                       if exec_cl else None)
+            st = exec_cl.get_order_status(ioc_oid) if (exec_cl and ioc_oid) else None
+            f = int(st.get('filled_qty', 0)) if st else 0
+            p = float(st.get('tradedPrice', 0)) if st else 0.0
+            if f > 0:
+                fills.append((f, p))
+                pending -= f
+            log.warning("[%s] %s partial IOC attempt %d: requested %d, filled %d, pending %d",
+                        username, reason, attempts, pending + f, f, pending)
+
+        exited = ordered - pending
+        tq = sum(q for q, _ in fills)
+        exit_price = (sum(q * pr for q, pr in fills) / tq) if tq else (
+            pos.get('last_price') or pos.get('entry') or 0.0)
+
+        if pending <= 0:
+            # fully exited (SL/exit partial + IOC remainder)
+            self._record_close_leg(fyers_sym, leg_key, exit_price, reason=f'{reason}_PARTIAL_IOC')
+        else:
+            if exited > 0:
+                self._record_close_leg(fyers_sym, leg_key, exit_price,
+                                       reason=f'{reason}_PARTIAL_IOC', partial_qty=exited)
+            leg['status'] = 'PARTIAL_FILL_EXIT'
+            leg['exit_reason'] = f'{reason}_RESIDUAL_UNRESOLVED'
+            log.critical("[%s] PARTIAL FILL UNRESOLVED (%s): %s ordered=%d filled=%d residual=%d "
+                         "after %d IOC attempts — MANUAL ACTION REQUIRED. leg=%s exit_order_id=%s",
+                         username, reason, pos.get('ns_symbol'), ordered, exited, pending,
+                         attempts, leg['status'], leg.get('exit_order_id'))
         self._save_state()
 
     # ── Broker-side protective stop ───────────────────────────────────────────
@@ -936,16 +1086,25 @@ class LiveTrader:
                 o = ob.get(str(leg.get('sl_order_id', '')))
                 if not o:
                     continue
-                if o.get('status', 0) == 2:   # broker SL FILLED
-                    pos        = self.positions.get(sym)
-                    exit_price = float(o.get('tradedPrice', 0)
-                                       or pos.get('trail_sl')
-                                       or pos.get('last_price', 0))
+                status     = o.get('status', 0)
+                filled_qty = int(o.get('filled_qty', 0))
+                ordered    = int(leg.get('qty', 0))
+                pos        = self.positions.get(sym)
+                sl_price   = float(o.get('tradedPrice', 0)
+                                   or pos.get('trail_sl')
+                                   or pos.get('last_price', 0))
+                if status == 2:   # broker SL FULLY filled
                     log.warning("[%s] BROKER SL fired: %s @ %.2f", username,
-                                pos['ns_symbol'], exit_price)
+                                pos['ns_symbol'], sl_price)
                     leg['sl_order_id'] = None
-                    self._record_close_leg(sym, leg_key, exit_price,
-                                           reason='BROKER_SL')
+                    self._record_close_leg(sym, leg_key, sl_price, reason='BROKER_SL')
+                elif 0 < filled_qty < ordered:   # PARTIAL SL → escalate (unbounded risk)
+                    log.warning("[%s] BROKER SL PARTIAL: %s %d of %d @ %.2f — escalating to IOC",
+                                username, pos['ns_symbol'], filled_qty, ordered, sl_price)
+                    self._handle_critical_partial(
+                        sym, leg_key, leg, 'SL',
+                        resting_order_id=leg.get('sl_order_id'),
+                        already_filled=filled_qty, fill_price=sl_price)
 
     # ── Exit fill detection ───────────────────────────────────────────────────
     def _check_exit_fills(self):
@@ -977,8 +1136,9 @@ class LiveTrader:
                 if not o:
                     continue
                 status = o.get('status', 0)
-                filled_qty = int(o.get('fldQty', 0))
-                
+                filled_qty = int(o.get('filled_qty', 0))   # normalised key (was 'fldQty' — never populated)
+                ordered = int(leg.get('qty', 0))
+
                 if status == 2:   # FILLED
                     pos        = self.positions.get(sym)
                     exit_price = float(o.get('tradedPrice', 0)
@@ -987,17 +1147,20 @@ class LiveTrader:
                              username, pos['ns_symbol'], exit_price, oid)
                     self._record_close_leg(sym, leg_key, exit_price,
                                            reason=leg.get('exit_reason', 'UNKNOWN'))
+                elif 0 < filled_qty < ordered:
+                    # PARTIAL exit — whether still working (6) or cancelled with a
+                    # partial (5): leaving qty open at broker is unbounded risk →
+                    # cancel any resting remainder and IOC-market the rest.
+                    pos = self.positions.get(sym)
+                    px  = float(o.get('tradedPrice', 0)
+                                or pos.get('last_price', pos.get('entry', 0)))
+                    log.warning("[%s] Exit PARTIAL: %s %d of %d @ %.2f — escalating to IOC",
+                                username, pos['ns_symbol'], filled_qty, ordered, px)
+                    self._handle_critical_partial(
+                        sym, leg_key, leg, 'EXIT',
+                        resting_order_id=(oid if status == 6 else None),
+                        already_filled=filled_qty, fill_price=px)
                 elif status in (1, 5):
-                    if filled_qty > 0:
-                        pos = self.positions.get(sym)
-                        exit_price = float(o.get('tradedPrice', 0)
-                                           or pos.get('last_price', pos.get('entry', 0)))
-                        log.warning("[%s] Exit PARTIALLY FILLED before cancel: %s @ %.2f (qty %d, order %s)",
-                                    username, pos['ns_symbol'], exit_price, filled_qty, oid)
-                        self._record_close_leg(sym, leg_key, exit_price,
-                                               reason=leg.get('exit_reason', 'UNKNOWN'),
-                                               partial_qty=filled_qty)
-                                               
                     log.error("[%s] Exit order %s CANCELLED/REJECTED — resetting to OPEN",
                               username, oid)
                     leg['exit_order_id'] = None
