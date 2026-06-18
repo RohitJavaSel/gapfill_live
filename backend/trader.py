@@ -648,10 +648,11 @@ class LiveTrader:
             leg['status']     = 'OPEN'
 
             # Update shared SL fields only if this is the first fill
-            if pos.get('init_sl') == pos.get('entry'):
+            if not pos.get('_sl_adjusted_for_fill'):
                 pos['init_sl']  = init_sl
                 pos['trail_sl'] = init_sl
                 pos['watermark'] = fill_price
+                pos['_sl_adjusted_for_fill'] = True
             pos['entry_ref'] = fill_price   # update tick guard ref
 
             log.info("[%s] Position OPEN: %s %s entry=%.2f init_sl=%.2f qty=%d",
