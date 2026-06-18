@@ -712,6 +712,9 @@ class LiveTrader:
             self._finalize_open_leg(fyers_sym, username, fill_price, qty)
 
         self._save_state()
+        # Phase 2.1: after fills confirm, verify they landed on the broker side.
+        if filled:
+            self._run_reconcile('POST_ORDER')
 
     # ── Partial-fill helpers (Phase 2.2) ──────────────────────────────────────
     def _apply_fill_progress(self, leg: dict, ordered: int, filled: int,
@@ -863,9 +866,6 @@ class LiveTrader:
                          username, reason, pos.get('ns_symbol'), ordered, exited, pending,
                          attempts, leg['status'], leg.get('exit_order_id'))
         self._save_state()
-        # Phase 2.1: after fills confirm, verify they landed on the broker side.
-        if filled:
-            self._run_reconcile('POST_ORDER')
 
     # ── Broker-side protective stop ───────────────────────────────────────────
     def _place_broker_sl(self, fyers_sym: str, leg_key: str, trigger: float):
