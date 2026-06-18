@@ -55,6 +55,7 @@ class ReconciliationReport:
     matched: int = 0
     qty_mismatch: int = 0
     db_only: int = 0
+    stale_pending: int = 0
     broker_only: int = 0
     errors: List[str] = field(default_factory=list)
     run_id: Optional[int] = None
@@ -143,11 +144,14 @@ class Reconciler:
                     qty_mismatch_count INTEGER DEFAULT 0,
                     db_only_count      INTEGER DEFAULT 0,
                     broker_only_count  INTEGER DEFAULT 0,
+                    stale_pending_count INTEGER DEFAULT 0,
                     errors             TEXT
                 )
                 """
             )
-            self._ensure_columns(conn, 'reconciliation_runs', {})  # no-op today; pattern in place
+            # Idempotent migration for DBs created before stale_pending_count existed.
+            self._ensure_columns(conn, 'reconciliation_runs',
+                                 {'stale_pending_count': 'INTEGER DEFAULT 0'})
             conn.commit()
 
     def _record_run_start(self, trigger: str) -> int:
@@ -164,10 +168,10 @@ class Reconciler:
             conn.execute(
                 """UPDATE reconciliation_runs
                    SET completed_at=?, matched_count=?, qty_mismatch_count=?,
-                       db_only_count=?, broker_only_count=?, errors=?
+                       db_only_count=?, broker_only_count=?, stale_pending_count=?, errors=?
                    WHERE id=?""",
                 (_now(), rep.matched, rep.qty_mismatch, rep.db_only, rep.broker_only,
-                 json.dumps(rep.errors) if rep.errors else None, run_id),
+                 rep.stale_pending, json.dumps(rep.errors) if rep.errors else None, run_id),
             )
             conn.commit()
 
@@ -189,13 +193,14 @@ class Reconciler:
             with self.trader._lock:
                 changed = False
                 for account_id, broker in self.pool.get_trading_accounts():
-                    changed |= self._reconcile_account(account_id, broker, rep)
+                    changed |= self._reconcile_account(account_id, broker, rep, trigger)
                 if changed:
                     self.trader._save_state()
             self._record_run_complete(run_id, rep)
             self.log.info(
-                "[recon] %s done: matched=%d qty_mismatch=%d db_only=%d broker_only=%d ok=%s",
-                trigger, rep.matched, rep.qty_mismatch, rep.db_only, rep.broker_only, rep.ok)
+                "[recon] %s done: matched=%d qty_mismatch=%d db_only=%d stale_pending=%d "
+                "broker_only=%d ok=%s", trigger, rep.matched, rep.qty_mismatch, rep.db_only,
+                rep.stale_pending, rep.broker_only, rep.ok)
             return rep
         except Exception as e:  # unexpected — record + re-raise (caller wraps)
             self._record_run_error(run_id, f"{type(e).__name__}: {e}")
@@ -210,7 +215,8 @@ class Reconciler:
             if leg and leg.get('status') == 'OPEN':
                 yield fysym, pos, leg
 
-    def _reconcile_account(self, account_id: str, broker, rep: ReconciliationReport) -> bool:
+    def _reconcile_account(self, account_id: str, broker, rep: ReconciliationReport,
+                           trigger: str) -> bool:
         changed = False
 
         # Can't verify an unauthenticated account → mark its legs STALE, no action.
@@ -245,11 +251,18 @@ class Reconciler:
             bnet = broker_map.pop(ksym, None)
 
             if bnet is None:
-                # DB_ONLY — broker has no MIS position for this symbol → externally closed.
-                self._handle_external_close(account_id, fysym, pos, leg)
-                rep.db_only += 1
-                changed = True
+                # DB_ONLY — but require TWO consecutive confirmations before closing,
+                # so a transient broker-empty (API hiccup → []) never mass-closes.
+                changed |= self._handle_db_only(account_id, fysym, pos, leg, trigger, rep)
                 continue
+
+            # Broker shows the position → if it was pending-close, the prior empty
+            # was transient; clear the stale flag.
+            if leg.get('reconciliation_status') == 'STALE_PENDING_CLOSE':
+                self.log.info("[%s] recon: transient broker empty cleared for %s — "
+                              "broker shows the position again", account_id, ksym)
+                leg['stale_first_seen_at'] = None
+                changed = True
 
             broker_qty = abs(bnet)
             sign_ok = (bnet > 0) == is_long
@@ -278,6 +291,33 @@ class Reconciler:
                 "doesn't track; NO action (Phase 2.3 take-over)", account_id, ksym, bnet)
 
         return changed
+
+    def _handle_db_only(self, account_id, fysym, pos, leg, trigger, rep) -> bool:
+        """Local OPEN but broker shows no MIS position. Confirm over TWO consecutive
+        reconciles before closing, so a single transient broker-empty (the swallowed
+        get_positions() → []) can't mass-close real positions.
+
+        First sighting (or any sighting at STARTUP — a restart must not auto-close
+        last session's pending legs) → STALE_PENDING_CLOSE, no close. A second
+        consecutive sighting (non-STARTUP) → actual external close."""
+        ksym = _fyers_to_kotak_symbol(fysym)
+        already_pending = leg.get('reconciliation_status') == 'STALE_PENDING_CLOSE'
+
+        if not already_pending or trigger == 'STARTUP':
+            leg['reconciliation_status'] = 'STALE_PENDING_CLOSE'
+            leg['stale_first_seen_at'] = _now()
+            leg['last_reconciled_at'] = _now()
+            rep.stale_pending += 1
+            self.log.info(
+                "[%s] recon DB_ONLY %s: broker has no MIS position — STALE_PENDING_CLOSE "
+                "(awaiting a 2nd confirmation before close%s)", account_id, ksym,
+                "; reset fresh on STARTUP" if (already_pending and trigger == 'STARTUP') else "")
+            return True
+
+        # Second consecutive confirmation → genuine external close.
+        self._handle_external_close(account_id, fysym, pos, leg)
+        rep.db_only += 1
+        return True
 
     def _handle_external_close(self, account_id, fysym, pos, leg):
         """Local says OPEN but broker has no position → it was closed externally

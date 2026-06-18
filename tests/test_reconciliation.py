@@ -121,17 +121,88 @@ def test_b_qty_mismatch_adopts_broker(db_path):
     assert legs["A"]["reconciliation_status"] == "QTY_MISMATCH"
 
 
-def test_c_db_only_external_close(db_path):
+def test_c_db_only_first_run_stale_not_closed(db_path):
+    """2-run guard: a single broker-empty must NOT close — only flag STALE_PENDING_CLOSE."""
     legs = {"A": _leg(750)}
     trader = FakeTrader({"NSE:SBIN-EQ": _pos("NSE:SBIN-EQ", "LONG", legs)})
     kotak = FakeKotak("A", [])                           # authed, but flat
     rec = Reconciler(FakePool([("A", kotak)]), trader, log, db_path=db_path)
     rep = rec.reconcile("PERIODIC")
-    assert rep.db_only == 1
+    assert rep.stale_pending == 1 and rep.db_only == 0
+    assert legs["A"]["status"] == "OPEN"                 # NOT closed on first sighting
+    assert legs["A"]["reconciliation_status"] == "STALE_PENDING_CLOSE"
+    assert legs["A"]["stale_first_seen_at"]
+    assert kotak.place_order_calls == 0
+
+
+def test_c2_db_only_second_run_external_close(db_path):
+    legs = {"A": _leg(750)}
+    trader = FakeTrader({"NSE:SBIN-EQ": _pos("NSE:SBIN-EQ", "LONG", legs)})
+    kotak = FakeKotak("A", [])
+    rec = Reconciler(FakePool([("A", kotak)]), trader, log, db_path=db_path)
+    r1 = rec.reconcile("PERIODIC")
+    assert r1.stale_pending == 1 and legs["A"]["status"] == "OPEN"
+    r2 = rec.reconcile("PERIODIC")                        # second consecutive empty
+    assert r2.db_only == 1 and r2.stale_pending == 0
     assert legs["A"]["status"] == "CLOSED"
     assert legs["A"]["exit_reason"] == "RECONCILED_EXTERNAL_CLOSE"
     assert legs["A"]["reconciliation_status"] == "EXTERNAL_CLOSE"
-    assert kotak.place_order_calls == 0
+
+
+def test_c3_stale_pending_cleared_when_broker_reappears(db_path):
+    legs = {"A": _leg(750)}
+    trader = FakeTrader({"NSE:SBIN-EQ": _pos("NSE:SBIN-EQ", "LONG", legs)})
+    kotak = FakeKotak("A", [])
+    rec = Reconciler(FakePool([("A", kotak)]), trader, log, db_path=db_path)
+    rec.reconcile("PERIODIC")                            # → STALE_PENDING_CLOSE
+    assert legs["A"]["reconciliation_status"] == "STALE_PENDING_CLOSE"
+    kotak._positions = [_row("SBIN-EQ", 750, "B")]       # transient empty was a blip
+    rep = rec.reconcile("PERIODIC")
+    assert rep.matched == 1 and rep.db_only == 0 and rep.stale_pending == 0
+    assert legs["A"]["reconciliation_status"] == "VERIFIED"   # MATCHED bucket
+    assert legs["A"]["stale_first_seen_at"] is None
+    assert legs["A"]["status"] == "OPEN"
+
+
+def test_c4_multi_leg_closes_only_after_second_empty(db_path):
+    positions = {f"NSE:STK{i}-EQ": _pos(f"NSE:STK{i}-EQ", "LONG", {"A": _leg(100 + i)})
+                 for i in range(5)}
+    trader = FakeTrader(positions)
+    kotak = FakeKotak("A", [])                           # broker empty on both runs
+    rec = Reconciler(FakePool([("A", kotak)]), trader, log, db_path=db_path)
+    r1 = rec.reconcile("PERIODIC")
+    assert r1.stale_pending == 5 and r1.db_only == 0
+    assert all(p["legs"]["A"]["status"] == "OPEN" for p in positions.values())
+    r2 = rec.reconcile("PERIODIC")
+    assert r2.db_only == 5
+    assert all(p["legs"]["A"]["status"] == "CLOSED" for p in positions.values())
+
+
+def test_c5_stale_pending_survives_state_roundtrip(db_path):
+    legs = {"A": _leg(750)}
+    trader = FakeTrader({"NSE:SBIN-EQ": _pos("NSE:SBIN-EQ", "LONG", legs)})
+    kotak = FakeKotak("A", [])
+    rec = Reconciler(FakePool([("A", kotak)]), trader, log, db_path=db_path)
+    rec.reconcile("PERIODIC")
+    # mirror _save_state/_load_state — the positions dict is JSON-persisted
+    restored = json.loads(json.dumps({"positions": trader.positions}, default=str))["positions"]
+    leg = restored["NSE:SBIN-EQ"]["legs"]["A"]
+    assert leg["reconciliation_status"] == "STALE_PENDING_CLOSE"
+    assert leg["stale_first_seen_at"]
+
+
+def test_c6_startup_keeps_prior_stale_pending_not_closed(db_path):
+    """A restart (STARTUP) must NOT auto-close a leg left STALE_PENDING_CLOSE last
+    session — the 2-run guard applies fresh."""
+    legs = {"A": _leg(750, reconciliation_status="STALE_PENDING_CLOSE",
+                       stale_first_seen_at="2026-06-17T15:00:00+05:30")}
+    trader = FakeTrader({"NSE:SBIN-EQ": _pos("NSE:SBIN-EQ", "LONG", legs)})
+    kotak = FakeKotak("A", [])
+    rec = Reconciler(FakePool([("A", kotak)]), trader, log, db_path=db_path)
+    rep = rec.reconcile("STARTUP")
+    assert rep.db_only == 0 and rep.stale_pending == 1
+    assert legs["A"]["status"] == "OPEN"
+    assert legs["A"]["reconciliation_status"] == "STALE_PENDING_CLOSE"
 
 
 def test_d_broker_only_no_write(db_path):
@@ -214,8 +285,20 @@ def test_j_audit_row_content(db_path):
     assert row["trigger"] == "PERIODIC"
     assert row["started_at"] and row["completed_at"]
     assert row["qty_mismatch_count"] == 1 and row["matched_count"] == 0
+    assert row["stale_pending_count"] == 0
     assert row["errors"] is None                            # clean run → null
     print("AUDIT ROW:", json.dumps(row))
+
+
+def test_k_audit_row_stale_pending_populated(db_path):
+    legs = {"A": _leg(750)}
+    trader = FakeTrader({"NSE:SBIN-EQ": _pos("NSE:SBIN-EQ", "LONG", legs)})
+    kotak = FakeKotak("A", [])                              # flat → first run = stale
+    rec = Reconciler(FakePool([("A", kotak)]), trader, log, db_path=db_path)
+    rec.reconcile("PERIODIC")
+    row = _runs(db_path)[-1]
+    assert row["stale_pending_count"] == 1 and row["db_only_count"] == 0
+    print("AUDIT ROW (stale):", json.dumps(row))
 
 
 def test_short_position_matches(db_path):
@@ -236,7 +319,35 @@ def test_carryforward_ignored(db_path):
     kotak = FakeKotak("A", [_row("SBIN-EQ", 750, "B", prod="CNC")])
     rec = Reconciler(FakePool([("A", kotak)]), trader, log, db_path=db_path)
     rep = rec.reconcile("PERIODIC")
-    assert rep.db_only == 1 and rep.matched == 0
+    # CNC ignored → MIS leg looks DB_ONLY → first run flags STALE_PENDING_CLOSE
+    assert rep.stale_pending == 1 and rep.matched == 0 and rep.db_only == 0
+    assert legs["A"]["reconciliation_status"] == "STALE_PENDING_CLOSE"
+
+
+def test_l_migration_adds_stale_column_to_legacy_db(db_path):
+    """Idempotent ALTER: a pre-addendum reconciliation_runs (no stale_pending_count)
+    is migrated on Reconciler init, then reconcile writes the column fine."""
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """CREATE TABLE reconciliation_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL,
+            completed_at TEXT, trigger TEXT NOT NULL, matched_count INTEGER DEFAULT 0,
+            qty_mismatch_count INTEGER DEFAULT 0, db_only_count INTEGER DEFAULT 0,
+            broker_only_count INTEGER DEFAULT 0, errors TEXT)""")
+    conn.commit(); conn.close()
+
+    legs = {"A": _leg(750)}
+    trader = FakeTrader({"NSE:SBIN-EQ": _pos("NSE:SBIN-EQ", "LONG", legs)})
+    kotak = FakeKotak("A", [_row("SBIN-EQ", 750, "B")])
+    rec = Reconciler(FakePool([("A", kotak)]), trader, log, db_path=db_path)  # migrates
+    conn = sqlite3.connect(db_path)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(reconciliation_runs)")}
+    finally:
+        conn.close()
+    assert "stale_pending_count" in cols
+    rec.reconcile("PERIODIC")                       # write path uses the new column
+    assert _runs(db_path)[-1]["matched_count"] == 1
 
 
 def test_parser_aliases_and_mis_filter():
