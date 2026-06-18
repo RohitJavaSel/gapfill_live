@@ -976,6 +976,8 @@ class LiveTrader:
                 if not o:
                     continue
                 status = o.get('status', 0)
+                filled_qty = int(o.get('fldQty', 0))
+                
                 if status == 2:   # FILLED
                     pos        = self.positions.get(sym)
                     exit_price = float(o.get('tradedPrice', 0)
@@ -985,10 +987,21 @@ class LiveTrader:
                     self._record_close_leg(sym, leg_key, exit_price,
                                            reason=leg.get('exit_reason', 'UNKNOWN'))
                 elif status in (1, 5):
+                    if filled_qty > 0:
+                        pos = self.positions.get(sym)
+                        exit_price = float(o.get('tradedPrice', 0)
+                                           or pos.get('last_price', pos.get('entry', 0)))
+                        log.warning("[%s] Exit PARTIALLY FILLED before cancel: %s @ %.2f (qty %d, order %s)",
+                                    username, pos['ns_symbol'], exit_price, filled_qty, oid)
+                        self._record_close_leg(sym, leg_key, exit_price,
+                                               reason=leg.get('exit_reason', 'UNKNOWN'),
+                                               partial_qty=filled_qty)
+                                               
                     log.error("[%s] Exit order %s CANCELLED/REJECTED — resetting to OPEN",
                               username, oid)
                     leg['exit_order_id'] = None
-                    leg['status']        = 'OPEN'
+                    if leg.get('status') != 'CLOSED':
+                        leg['status'] = 'OPEN'
                 elif status == 6:  # OPEN/PENDING
                     now_ts = time.time()
                     if now_ts - leg.get('exit_last_modify_time', 0) >= 10:
@@ -1018,7 +1031,7 @@ class LiveTrader:
 
     # ── Record close for one leg ──────────────────────────────────────────────
     def _record_close_leg(self, fyers_sym: str, leg_key: str,
-                          exit_price: float, reason: str):
+                          exit_price: float, reason: str, partial_qty: int = 0):
         pos = self.positions.get(fyers_sym)
         if not pos:
             return
@@ -1029,18 +1042,24 @@ class LiveTrader:
         real_username = leg.get('username', leg_key)
 
         entry      = leg.get('entry_fill') or pos.get('entry', 0)
-        cost_buy   = leg.get('cost_buy', 0)
+        close_qty  = partial_qty if partial_qty > 0 else leg['qty']
+        
+        if leg['qty'] > 0:
+            cost_buy_portion = (leg.get('cost_buy', 0) / leg['qty']) * close_qty
+        else:
+            cost_buy_portion = leg.get('cost_buy', 0)
+            
         cost_sell  = _calc_costs('SELL' if pos['direction'] == 'LONG' else 'BUY',
-                                  exit_price, leg['qty'])
-        gross      = _gross_pnl(pos['direction'], entry, exit_price, leg['qty'])
-        total_cost = round(cost_buy + cost_sell, 2)
+                                  exit_price, close_qty)
+        gross      = _gross_pnl(pos['direction'], entry, exit_price, close_qty)
+        total_cost = round(cost_buy_portion + cost_sell, 2)
         net        = round(gross - total_cost, 2)
 
         closed_rec = {
             'ns_symbol':   pos['ns_symbol'],
             'fyers_symbol':fyers_sym,
             'direction':   pos['direction'],
-            'qty':         leg['qty'],
+            'qty':         close_qty,
             'entry_fill':  entry,
             'exit_fill':   round(exit_price, 2),
             'init_sl':     pos['init_sl'],
@@ -1058,17 +1077,19 @@ class LiveTrader:
         self.session_pnl[real_username] = round(
             self.session_pnl.get(real_username, 0.0) + net, 2)
 
-        log.info("[%s] CLOSED %s %s entry=%.2f exit=%.2f net=₹%s reason=%s",
-                 real_username, pos['ns_symbol'], pos['direction'],
+        log.info("[%s] CLOSED %s %s qty=%d entry=%.2f exit=%.2f net=₹%s reason=%s",
+                 real_username, pos['ns_symbol'], pos['direction'], close_qty,
                  entry, exit_price, f"{net:+,.0f}", reason)
 
-        # Cancel any still-resting broker SL for this leg (e.g. a normal exit
-        # filled while the protective stop was still live).
-        self._cancel_broker_sl(leg, leg_key)
-
-        # Mark leg closed
-        leg['status']     = 'CLOSED'
-        leg['unrealized'] = 0.0
+        if partial_qty > 0 and partial_qty < leg['qty']:
+            leg['qty'] -= partial_qty
+            leg['cost_buy'] -= cost_buy_portion
+        else:
+            # Cancel any still-resting broker SL for this leg (e.g. a normal exit
+            # filled while the protective stop was still live).
+            self._cancel_broker_sl(leg, leg_key)
+            leg['status']     = 'CLOSED'
+            leg['unrealized'] = 0.0
 
         # Remove position if ALL legs are done
         all_done = all(l.get('status') in ('CLOSED', 'FAILED')
