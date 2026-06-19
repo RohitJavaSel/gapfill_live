@@ -729,15 +729,17 @@ class LiveTrader:
                 pos = self.positions.get(sym)
                 if not pos:
                     continue
-                # Check at least one leg is OPEN
+                if _tick_is_bad(pos, ltp):
+                    continue
+
+                # Always update last_price so entry/exit chasers can function
+                pos['last_price'] = ltp
+
+                # Evaluate trailing SL only if at least one leg is OPEN
                 open_legs = [u for u, l in pos['legs'].items()
                              if l.get('status') == 'OPEN']
                 if not open_legs:
                     continue
-                if _tick_is_bad(pos, ltp):
-                    continue
-
-                pos['last_price'] = ltp
                 # Update per-leg unrealized
                 for u in open_legs:
                     leg = pos['legs'][u]
