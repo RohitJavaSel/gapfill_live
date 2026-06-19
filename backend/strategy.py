@@ -262,8 +262,8 @@ def scan_picks() -> List[dict]:
             continue
         entry = p['entry']
         
-        # User request: "initial sl set as 1% of the stock price and compare with atr which ever is less"
-        sl_distance = min(entry * 0.01, atr)
+        # User request: "initial sl set as 1% of the stock price and compare with atr which ever is less" (atr means 4x ATR)
+        sl_distance = min(entry * 0.01, config.INIT_ATR_MULT * atr)
         effective_atr = sl_distance / config.INIT_ATR_MULT if config.INIT_ATR_MULT else atr
         
         if sl_distance < (config.INIT_ATR_MULT * atr):

@@ -636,8 +636,8 @@ class LiveTrader:
 
             # Recompute init_sl from actual fill
             atr = pos['atr']
-            # "the initial sl set as 1% of the stock price and compare with atr which ever is less"
-            sl_distance = min(fill_price * 0.01, atr)
+            # "the initial sl set as 1% of the stock price and compare with atr which ever is less" (4x atr)
+            sl_distance = min(fill_price * 0.01, config.INIT_ATR_MULT * atr)
             if pos['direction'] == 'LONG':
                 init_sl = round(fill_price - sl_distance, 2)
             else:
