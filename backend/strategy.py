@@ -261,19 +261,29 @@ def scan_picks() -> List[dict]:
             log.warning("Skip %s: ATR not available", p['ns_symbol'])
             continue
         entry = p['entry']
-        init_sl = (entry - config.INIT_ATR_MULT * atr
+        
+        # User request: "initial sl set as 1% of the stock price and compare with atr which ever is less"
+        sl_distance = min(entry * 0.01, atr)
+        effective_atr = sl_distance / config.INIT_ATR_MULT if config.INIT_ATR_MULT else atr
+        
+        if sl_distance < (config.INIT_ATR_MULT * atr):
+            log.info("Capped Initial SL distance for %s to %.4f (1%% of %.2f)", 
+                     p['ns_symbol'], sl_distance, entry)
+
+        init_sl = (entry - sl_distance
                    if p['direction'] == 'LONG'
-                   else entry + config.INIT_ATR_MULT * atr)
-        scale_out_target = (entry + config.SCALE_OUT_ATR_MULT * atr
+                   else entry + sl_distance)
+        scale_out_target = (entry + config.SCALE_OUT_ATR_MULT * effective_atr
                             if p['direction'] == 'LONG'
-                            else entry - config.SCALE_OUT_ATR_MULT * atr)
+                            else entry - config.SCALE_OUT_ATR_MULT * effective_atr)
         qty = int(config.PER_TRADE_RS // entry)
         if qty < config.MIN_QTY:
             log.info("Skip %s: qty=%d < MIN_QTY=%d (entry=%.2f)",
                      p['ns_symbol'], qty, config.MIN_QTY, entry)
             continue
         p.update({
-            'atr':       round(atr, 4),
+            'raw_atr':   round(atr, 4),
+            'atr':       round(effective_atr, 4),
             'init_sl':   round(init_sl, 2),
             'trail_sl':  round(init_sl, 2),
             'scale_out_target': round(scale_out_target, 2),
@@ -281,8 +291,8 @@ def scan_picks() -> List[dict]:
             'qty':       qty,
         })
         picks.append(p)
-        log.info("PICK %s %s qty=%d entry=%.2f gap=%+.3f%% ATR=%.4f init_sl=%.2f",
-                 p['ns_symbol'], p['direction'], qty, entry, p['gap_pct'], atr, init_sl)
+        log.info("PICK %s %s qty=%d entry=%.2f gap=%+.3f%% ATR=%.4f (raw=%.4f) init_sl=%.2f",
+                 p['ns_symbol'], p['direction'], qty, entry, p['gap_pct'], effective_atr, atr, init_sl)
 
     return picks
 
