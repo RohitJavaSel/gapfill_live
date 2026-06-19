@@ -468,7 +468,14 @@ class FyersClient:
             on_error      = self._ws_on_error,
             on_message    = self._ws_on_msg,
         )
-        threading.Thread(target=self._ws_run, daemon=True).start()
+        
+        # Prevent thread explosion: wait for the old thread to cleanly exit
+        if getattr(self, '_ws_thread', None) and self._ws_thread.is_alive():
+            log.warning("[%s] WS start_ws: previous thread is still alive! Waiting for it to exit before spawning a new one.", self.account_id)
+            return
+
+        self._ws_thread = threading.Thread(target=self._ws_run, daemon=True)
+        self._ws_thread.start()
         log.info("[%s] WS start_ws: new socket created, thread launched", self.account_id)
 
     def subscribe_symbols(self, symbols: list):
