@@ -44,7 +44,14 @@ UI_SECRET   = os.getenv('GFLT_SECRET', 'gflt-default-secret-change-me')
 # ── Safety flag ──────────────────────────────────────────────────────────────
 # When True, real MIS orders are placed.
 # Set to False only for integration testing with mock responses.
-LIVE_TRADING = True
+# Env-driven (default True ⇒ no behavior change when LIVE_TRADING is unset).
+# NOTE: this flag currently surfaces in the status API; actual paper-mode
+# enforcement on Lightsail is the gflt_launch.py [PAPER EXEC SHIM] wrapper +
+# absent Kotak credentials. Order-gating on this flag is a future change.
+LIVE_TRADING = os.getenv('LIVE_TRADING', 'True').lower() == 'true'
+# Paper exec shim toggle (read by the external launch wrapper; default off here
+# so unset ⇒ no behavior change).
+PAPER_SHIM_ENABLED = os.getenv('PAPER_SHIM_ENABLED', 'False').lower() == 'true'
 
 # ── Execution broker ─────────────────────────────────────────────────────────
 # 'kotak'  → place orders via Kotak Neo (zero brokerage), data still via Fyers
