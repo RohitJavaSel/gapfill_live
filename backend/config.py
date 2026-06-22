@@ -131,6 +131,13 @@ SCALE_OUT_PCT         = 0.0
 TICK_INSANE_ENTRY_PCT  = 0.08   # 8% from entry fill
 TICK_INSANE_WHOUSE_PCT = 0.20   # 20% from warehouse prev_close
 
+# Per-symbol tick-staleness guard. If an OPEN position has not received a fresh
+# VALID tick within this many seconds, the trailing SL is operating on a frozen
+# last_price (e.g. when the WS feed for that symbol delivers only entry-guard-
+# rejected garbage while the connection still looks healthy). On staleness we pull
+# a REST quote so the SL is re-evaluated on a real price, and force a resubscribe.
+STALE_TICK_SECS = 30
+
 # ── Cost stack (intraday equity MIS) — matches paper-trader exactly ──────────
 BROKERAGE_PCT       = 0.0003
 BROKERAGE_CAP       = 20.0

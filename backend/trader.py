@@ -366,6 +366,69 @@ class LiveTrader:
             self._check_circuit_breaker()
             self._check_per_stock_caps()
             self._maybe_finalize_eod()
+        # Outside the lock: per-symbol tick-staleness guard. Its get_quotes() REST
+        # call must NOT hold self._lock, so it manages its own locking internally.
+        self.check_stale_positions()
+
+    def check_stale_positions(self):
+        """Per-symbol tick-staleness guard.
+
+        If an OPEN position has not received a fresh VALID WS tick within
+        config.STALE_TICK_SECS, the trailing SL is blind — it is evaluating a frozen
+        last_price. This happens when the WS feed for that one symbol delivers only
+        entry-guard-rejected garbage (or no ticks) while the connection still looks
+        healthy (the connection-level staleness check in fyers_client uses the last
+        tick from ANY symbol, so a single stale symbol is invisible to it).
+
+        On staleness: (1) alert, (2) force a resubscribe, (3) pull a REST quote and
+        feed it through the SAME trailing-SL evaluation as a live tick — so a stop that
+        should have fired against the real (un-ticked) price now fires. Paper-safe: the
+        REST price is still run through _tick_is_bad before use.
+        """
+        now = time.time()
+        pool = get_pool()
+        dc = pool.get_data_client()
+        with self._lock:
+            stale = [(sym, pos['fyers_symbol']) for sym, pos in self.positions.items()
+                     if any(l.get('status') == 'OPEN' for l in pos['legs'].values())
+                     and now - pos.get('last_tick_ts', 0) > config.STALE_TICK_SECS]
+        if not stale:
+            return
+        log.warning("Stale ticks (>%ds) on %d open position(s): %s — REST fallback + resubscribe",
+                    config.STALE_TICK_SECS, len(stale), [s for s, _ in stale])
+        if dc and hasattr(dc, 'force_resubscribe'):
+            try:
+                dc.force_resubscribe()
+            except Exception as e:
+                log.warning("staleness resubscribe failed: %s", e)
+        quotes = dc.get_quotes([fs for _, fs in stale]) if dc else {}
+        exits_needed = []
+        with self._lock:
+            for sym, fsym in stale:
+                pos = self.positions.get(sym)
+                if not pos:
+                    continue
+                ltp = (quotes.get(fsym) or {}).get('lp')
+                if ltp is None:
+                    continue
+                ltp = float(ltp)
+                if _tick_is_bad(pos, ltp):      # REST quote also garbage → leave stale
+                    continue
+                pos['last_price'] = ltp
+                pos['last_tick_ts'] = now       # treat the REST quote as a fresh price
+                for u, leg in pos['legs'].items():
+                    if leg.get('status') == 'OPEN' and leg.get('entry_fill'):
+                        leg['unrealized'] = _gross_pnl(pos['direction'], leg['entry_fill'],
+                                                       ltp, leg['qty'])
+                if update_trail(pos, ltp) == 'EXIT':
+                    exits_needed.append(sym)
+        for sym in exits_needed:
+            with self._lock:
+                pos = self.positions.get(sym)
+                if pos and any(l.get('status') == 'OPEN' for l in pos['legs'].values()):
+                    log.warning("Trail SL crossed via REST fallback (stale WS): %s ltp=%.2f sl=%.2f → exit",
+                                pos['ns_symbol'], pos['last_price'], pos['trail_sl'])
+                    self._place_exit_orders(sym, reason='SL_HIT')
 
     def _has_active_legs(self) -> bool:
         """True if any leg is still pending entry, open, or closing."""
@@ -462,6 +525,7 @@ class LiveTrader:
                 'watermark':    p.get('entry'),
                 'last_price':   p.get('entry'),
                 'entry_ref':    p.get('entry'),
+                'last_tick_ts': time.time(),   # seed fresh so a new position isn't "stale"
                 'opened_at':    now,
                 'legs':         {},
             }
@@ -736,6 +800,7 @@ class LiveTrader:
 
                 # Always update last_price so entry/exit chasers can function
                 pos['last_price'] = ltp
+                pos['last_tick_ts'] = time.time()   # per-symbol freshness (staleness guard)
 
                 # Evaluate trailing SL only if at least one leg is OPEN
                 open_legs = [u for u, l in pos['legs'].items()
