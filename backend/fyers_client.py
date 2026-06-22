@@ -578,13 +578,31 @@ class FyersClient:
         log.warning("[%s] WS hard reconnect complete", self.account_id)
 
     def _ws_run(self):
+        # ROOT-CAUSE FIX for the connect→null→restart flap + thread leak:
+        # the SDK's connect() and keep_running() BOTH return immediately (they spawn
+        # background threads — run_forever / infy_loop / message / ping — and do not
+        # block). The old code therefore hit `finally: self._ws = None` within ms, while
+        # the connection was alive and ticking. maybe_scan then saw `_ws is None` and
+        # restarted every poll, orphaning ~4 SDK threads per cycle (≈8 threads/min leak)
+        # and churning the connection. Here we BLOCK while the SDK reports the socket
+        # connected, so self._ws stays set and no spurious restart fires. On a real
+        # drop, is_connected() flips false → we exit → maybe_scan does a clean reconnect.
+        ws = self._ws
         try:
-            self._ws.connect()
-            self._ws.keep_running()
+            ws.connect()
+            ws.keep_running()
+            while self._ws is ws:                     # exit if a restart replaced our socket
+                try:
+                    if not ws.is_connected():         # SDK truthy while __ws_object is open
+                        break
+                except Exception:
+                    break
+                time.sleep(1)
         except Exception as e:
             log.warning("[%s] WS thread exited: %s", self.account_id, e)
         finally:
-            self._ws = None
+            if self._ws is ws:                        # don't clobber a replacement socket
+                self._ws = None
 
     def _ws_on_connect(self):
         # Fresh connect → clear the -99 error streak.
