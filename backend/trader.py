@@ -126,6 +126,9 @@ class LiveTrader:
         self.last_force_exit_date: Optional[str] = None
         self.breaker_tripped: bool               = False
         self.breaker_tripped_at: Optional[str]   = None
+        # WS kill-switch: halt new auto-entries when the feed is dead in market hours.
+        self._ws_killed: bool                    = False
+        self._last_feed_tick_ts: float           = 0.0   # epoch we last observed a fresh WS tick
         self.broadcast: Optional[Callable]       = None
         # Reentrant lock — several locked methods call other locked methods
         # (e.g. poll → _check_exit_fills → _record_close_leg) on the same thread.
@@ -369,6 +372,36 @@ class LiveTrader:
         # Outside the lock: per-symbol tick-staleness guard. Its get_quotes() REST
         # call must NOT hold self._lock, so it manages its own locking internally.
         self.check_stale_positions()
+        self._check_ws_health()
+
+    def _check_ws_health(self):
+        """Kill-switch: if the WS feed has delivered NO fresh tick for > WS_KILL_SECS
+        during market hours, halt NEW auto-entries and alert CRITICAL. Open positions
+        stay SL-protected via the REST staleness fallback (check_stale_positions). Auto-
+        recovers when ticks resume. Robust to WS restarts (which reset the per-socket
+        last-tick clock to 0): we track the last time we OBSERVED a real tick."""
+        if not getattr(config, 'WS_KILL_ENABLED', True):
+            return
+        if self.state not in ('WAITING', 'TRADING'):
+            return
+        if not (config.SCAN_HHMM <= _hhmm() < config.FORCE_EXIT_HHMM):
+            return
+        now = time.time()
+        dc = get_pool().get_data_client()
+        last = float(getattr(dc, '_last_tick_time', 0.0) or 0.0) if dc else 0.0
+        if last > self._last_feed_tick_ts:
+            self._last_feed_tick_ts = last          # observed a fresh tick
+        if self._last_feed_tick_ts == 0.0:
+            self._last_feed_tick_ts = now           # initialise on first market-hours check
+        dead = (now - self._last_feed_tick_ts) > config.WS_KILL_SECS
+        if dead and not self._ws_killed:
+            self._ws_killed = True
+            log.critical("KILL SWITCH: WS feed dead %.0fs (>%ds) — halting NEW auto-entries; "
+                         "open positions stay SL-protected via REST fallback.",
+                         now - self._last_feed_tick_ts, config.WS_KILL_SECS)
+        elif not dead and self._ws_killed:
+            self._ws_killed = False
+            log.warning("KILL SWITCH cleared: WS feed recovered — auto-entries re-enabled.")
 
     def check_stale_positions(self):
         """Per-symbol tick-staleness guard.
@@ -462,6 +495,9 @@ class LiveTrader:
             return
         if self.breaker_tripped:
             log.warning("force_scan: circuit breaker tripped")
+            return
+        if self._ws_killed:
+            log.critical("force_scan: WS kill-switch active (feed dead) — NOT entering trades blind")
             return
 
         pool        = get_pool()

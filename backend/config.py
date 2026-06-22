@@ -138,6 +138,12 @@ TICK_INSANE_WHOUSE_PCT = 0.20   # 20% from warehouse prev_close
 # a REST quote so the SL is re-evaluated on a real price, and force a resubscribe.
 STALE_TICK_SECS = 30
 
+# WS kill-switch: if the feed delivers no fresh tick for this many seconds during
+# market hours, halt NEW auto-entries (don't trade blind) and alert CRITICAL. Open
+# positions stay SL-protected via the REST staleness fallback. Auto-recovers on ticks.
+WS_KILL_ENABLED = True
+WS_KILL_SECS    = 120
+
 # ── Cost stack (intraday equity MIS) — matches paper-trader exactly ──────────
 BROKERAGE_PCT       = 0.0003
 BROKERAGE_CAP       = 20.0

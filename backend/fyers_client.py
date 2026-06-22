@@ -6,7 +6,7 @@ Pass account_id=username to FyersClient() to get a per-account instance
 with its own token stored at data/tokens/{username}.json.
 """
 from __future__ import annotations
-import base64, hashlib, hmac, json, logging, struct, time
+import base64, hashlib, hmac, json, logging, struct, threading, time
 from datetime import datetime, date
 from pathlib import Path
 from typing import Callable, Optional
@@ -467,6 +467,16 @@ class FyersClient:
                      self.account_id, self._ws_start_cooldown_until - now)
             return
         self._ws_start_cooldown_until = now + 15  # 15-second cooldown between restarts
+
+        # Tear down ANY previous socket/thread FIRST. Critical: the old code created
+        # the new FyersDataSocket before the "old thread alive" guard, so every restart
+        # leaked a socket (and its SDK reconnect threads). Combined with reconnect=True
+        # (the SDK's own auto-reconnect spawning threads) this leaked ~9 threads/min
+        # until pthread_create failed with "can't start new thread" → the WS could no
+        # longer stay alive (2026-06-22 session). We now own reconnection ourselves
+        # (maybe_scan / _hard_reconnect) with reconnect=False, one socket at a time.
+        self._teardown_ws()
+
         access = f"{self.client_id}:{self._access_token}"
         self._on_tick = on_tick
         self._desired_symbols = set(symbols)
@@ -476,21 +486,29 @@ class FyersClient:
             log_path      = '',
             litemode      = False,
             write_to_file = False,
-            reconnect     = True,
+            reconnect     = False,   # WE own reconnection; SDK auto-reconnect leaks threads
             on_connect    = self._ws_on_connect,
             on_close      = self._ws_on_close,
             on_error      = self._ws_on_error,
             on_message    = self._ws_on_msg,
         )
-        
-        # Prevent thread explosion: wait for the old thread to cleanly exit
-        if getattr(self, '_ws_thread', None) and self._ws_thread.is_alive():
-            log.warning("[%s] WS start_ws: previous thread is still alive! Waiting for it to exit before spawning a new one.", self.account_id)
-            return
-
         self._ws_thread = threading.Thread(target=self._ws_run, daemon=True)
         self._ws_thread.start()
-        log.info("[%s] WS start_ws: new socket created, thread launched", self.account_id)
+        log.info("[%s] WS start_ws: new socket (reconnect=False) + thread launched", self.account_id)
+
+    def _teardown_ws(self):
+        """Fully close the previous socket and join its thread so threads don't leak
+        across restarts. Best-effort; bounded join so the caller never blocks long."""
+        old = self._ws
+        self._ws = None
+        if old is not None:
+            try:
+                old.close_connection()
+            except Exception:
+                pass
+        t = getattr(self, '_ws_thread', None)
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
 
     def subscribe_symbols(self, symbols: list):
         # Always record the intent so a reconnect resubscribes these, even if
