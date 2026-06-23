@@ -72,6 +72,9 @@ MAX_GAP_PCT    = 1.0
 TOP_N          = 5
 SCAN_QUEUE_SIZE= 10      # Number of stocks to queue up for fallback selection
 MIN_PRE_MARKET_VOLUME = 10_000  # Minimum pre-market volume required
+QUOTE_FRESH_SECS = 5     # prev_close (Tier 1): use Fyers quote if its last-trade (tt) is within
+                         # this many seconds at scan; else warehouse-fresh fallback; else skip symbol
+RUPEE_SL_CAP     = 300   # per-trade hard loss cap in Rs (Tier 2): init SL = tighter of 4xATR or this
 
 # ── Position sizing ──────────────────────────────────────────────────────────
 MARGIN_PER_STOCK = int(os.getenv('MARGIN_PER_STOCK', '20000'))

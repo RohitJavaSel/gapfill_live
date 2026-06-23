@@ -78,28 +78,42 @@ def _prevday_atr_from_warehouse(ns_sym: str, period: int = 14) -> Optional[float
         return None
 
 
-def _prev_close_from_warehouse(ns_sym: str) -> Optional[float]:
-    """Return the most recent close from the warehouse (used as prev_close)."""
+def _prev_close_from_warehouse(ns_sym: str):
+    """Return (close, date) of the most recent pre-today 5m bar in the warehouse,
+    or (None, None). The date lets the caller verify the bar is the *prior trading
+    day* (a stale warehouse — e.g. missing yesterday — must not be trusted; this was
+    the 2026-06-23 TECHM bug)."""
     sym      = ns_sym.replace('.NS', '')
     csv_path = config.WAREHOUSE_DIR / sym / '5m.csv'
     if not csv_path.exists():
-        return None
+        return None, None
     try:
         today_ist = datetime.now(IST).date()
-        last_close = None
+        last_close, last_date = None, None
         with csv_path.open(encoding='utf-8') as fh:
             for row in csv.reader(fh):
                 if not row:
                     continue
                 try:
                     ts = int(float(row[0]))
-                    if datetime.fromtimestamp(ts, tz=IST).date() < today_ist:
-                        last_close = float(row[4])
+                    d  = datetime.fromtimestamp(ts, tz=IST).date()
+                    if d < today_ist:
+                        last_close, last_date = float(row[4]), d
                 except (ValueError, IndexError):
                     continue
-        return last_close
+        return last_close, last_date
     except Exception:
-        return None
+        return None, None
+
+
+def _prior_trading_day(d):
+    """Most recent NSE trading day strictly before d (skips weekends + NSE_HOLIDAYS)."""
+    c = d - timedelta(days=1)
+    for _ in range(15):
+        if c.weekday() < 5 and c.isoformat() not in config.NSE_HOLIDAYS:
+            return c
+        c -= timedelta(days=1)
+    return c
 
 
 def compute_atr(fyers_sym: str, period: int = 14) -> Optional[float]:
@@ -186,7 +200,7 @@ def scan_picks() -> List[dict]:
              config.F_NIFTY_THR)
 
     candidates = []
-    skipped = {'no_quote': 0, 'bad_data': 0, 'too_expensive': 0, 'out_of_band': 0, 'low_volume': 0}
+    skipped = {'no_quote': 0, 'bad_data': 0, 'too_expensive': 0, 'out_of_band': 0, 'low_volume': 0, 'stale_data': 0}
 
     for ns_sym, fy_sym in zip(active_ns, fyers_syms):
         q = quotes.get(fy_sym)
@@ -194,19 +208,36 @@ def scan_picks() -> List[dict]:
             skipped['no_quote'] += 1
             continue
 
-        wh_pc      = _prev_close_from_warehouse(ns_sym)
-        prev_close = wh_pc or q.get('prev_close_price') or q.get('pc')
-        opn        = q.get('o') or q.get('open_price')
-        volume     = q.get('volume') or 0
+        # ── prev_close (Tier 1): Fyers quote (primary, freshness-checked via tt) →
+        #    warehouse last-5m close IF it is the prior trading day → else SKIP (no bad data) ──
+        q_pc = q.get('prev_close_price') or q.get('pc')
+        tt   = q.get('tt')
+        q_fresh = bool(tt) and (datetime.now(IST).timestamp() - float(tt)) <= config.QUOTE_FRESH_SECS
+        wh_pc, wh_date = _prev_close_from_warehouse(ns_sym)
+        wh_fresh = (wh_pc is not None and wh_pc > 0
+                    and wh_date == _prior_trading_day(datetime.now(IST).date()))
+        if q_pc and q_pc > 0 and q_fresh:
+            prev_close, pc_src = q_pc, 'quote'
+        elif wh_fresh:
+            prev_close, pc_src = wh_pc, 'warehouse'
+        else:
+            skipped['stale_data'] += 1
+            log.info("Skip %s: no fresh prev_close (quote=%s, wh=%s@%s, prior_td=%s)",
+                     ns_sym, 'fresh' if q_fresh else 'stale', wh_pc, wh_date,
+                     _prior_trading_day(datetime.now(IST).date()))
+            continue
 
-        if not prev_close or not opn or prev_close <= 0 or opn <= 0:
+        opn    = q.get('o') or q.get('open_price')
+        volume = q.get('volume') or 0
+        if not opn or opn <= 0:
             skipped['bad_data'] += 1
             continue
         if volume < config.MIN_PRE_MARKET_VOLUME:
             skipped['low_volume'] += 1
             continue
-        if wh_pc and abs((opn - wh_pc) / wh_pc) > 0.20:
-            log.warning("Suspect data %s: wh_close=%.2f quote_open=%.2f — skipped", ns_sym, wh_pc, opn)
+        if abs((opn - prev_close) / prev_close) > 0.20:   # sanity: open within 20% of prev_close
+            log.warning("Suspect data %s: prev_close=%.2f open=%.2f (src=%s) — skipped",
+                        ns_sym, prev_close, opn, pc_src)
             skipped['bad_data'] += 1
             continue
         if opn > config.MAX_PRICE:
@@ -261,14 +292,21 @@ def scan_picks() -> List[dict]:
             log.warning("Skip %s: ATR not available", p['ns_symbol'])
             continue
         entry = p['entry']
-        
-        # User request: "initial sl set as 1% of the stock price and compare with atr which ever is less" (atr means 4x ATR)
-        sl_distance = min(entry * 0.01, config.INIT_ATR_MULT * atr)
+        qty = int(config.PER_TRADE_RS // entry)
+        if qty < config.MIN_QTY:
+            log.info("Skip %s: qty=%d < MIN_QTY=%d (entry=%.2f)",
+                     p['ns_symbol'], qty, config.MIN_QTY, entry)
+            continue
+
+        # Tier 2 — SL distance = tighter of 4xATR or the Rs RUPEE_SL_CAP per-trade loss cap.
+        # (RUPEE_SL_CAP / qty = the adverse price move at which unrealized P&L hits -RUPEE_SL_CAP.)
+        atr_dist    = config.INIT_ATR_MULT * atr
+        rupee_dist  = config.RUPEE_SL_CAP / qty
+        sl_distance = min(atr_dist, rupee_dist)
         effective_atr = sl_distance / config.INIT_ATR_MULT if config.INIT_ATR_MULT else atr
-        
-        if sl_distance < (config.INIT_ATR_MULT * atr):
-            log.info("Capped Initial SL distance for %s to %.4f (1%% of %.2f)", 
-                     p['ns_symbol'], sl_distance, entry)
+        if rupee_dist < atr_dist:
+            log.info("Rs%d SL cap binds for %s: dist=%.4f (vs 4xATR=%.4f, qty=%d, entry=%.2f)",
+                     config.RUPEE_SL_CAP, p['ns_symbol'], sl_distance, atr_dist, qty, entry)
 
         init_sl = (entry - sl_distance
                    if p['direction'] == 'LONG'
@@ -276,11 +314,6 @@ def scan_picks() -> List[dict]:
         scale_out_target = (entry + config.SCALE_OUT_ATR_MULT * effective_atr
                             if p['direction'] == 'LONG'
                             else entry - config.SCALE_OUT_ATR_MULT * effective_atr)
-        qty = int(config.PER_TRADE_RS // entry)
-        if qty < config.MIN_QTY:
-            log.info("Skip %s: qty=%d < MIN_QTY=%d (entry=%.2f)",
-                     p['ns_symbol'], qty, config.MIN_QTY, entry)
-            continue
         p.update({
             'raw_atr':   round(atr, 4),
             'atr':       round(effective_atr, 4),
