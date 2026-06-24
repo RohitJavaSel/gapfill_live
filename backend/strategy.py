@@ -298,15 +298,21 @@ def scan_picks() -> List[dict]:
                      p['ns_symbol'], qty, config.MIN_QTY, entry)
             continue
 
-        # Tier 2 — SL distance = tighter of 4xATR or the Rs RUPEE_SL_CAP per-trade loss cap.
-        # (RUPEE_SL_CAP / qty = the adverse price move at which unrealized P&L hits -RUPEE_SL_CAP.)
+        # SL distance = tighter of 4xATR or 1% of entry (Arijit's backtested formula).
+        # REVERTED 2026-06-24 from the Tier-2 Rs300 cap: at qty for a ~Rs1L position the
+        # Rs300 cap = ~0.3%, which sat *inside* the 0.5% entry buffer + opening-range noise
+        # and instant-stopped all 5 trades on 2026-06-24 (-Rs3,495). Arijit's 1-month forward
+        # test validates min(4xATR, 1%) as the designed live behavior.
+        #   --- Tier-2 Rs300 cap (kept for traceability; superseded by the SL sweep backtest) ---
+        #   rupee_dist  = config.RUPEE_SL_CAP / qty
+        #   sl_distance = min(config.INIT_ATR_MULT * atr, rupee_dist)
         atr_dist    = config.INIT_ATR_MULT * atr
-        rupee_dist  = config.RUPEE_SL_CAP / qty
-        sl_distance = min(atr_dist, rupee_dist)
+        pct_dist    = entry * 0.01
+        sl_distance = min(atr_dist, pct_dist)
         effective_atr = sl_distance / config.INIT_ATR_MULT if config.INIT_ATR_MULT else atr
-        if rupee_dist < atr_dist:
-            log.info("Rs%d SL cap binds for %s: dist=%.4f (vs 4xATR=%.4f, qty=%d, entry=%.2f)",
-                     config.RUPEE_SL_CAP, p['ns_symbol'], sl_distance, atr_dist, qty, entry)
+        if pct_dist < atr_dist:
+            log.info("1%% SL cap binds for %s: dist=%.4f (vs 4xATR=%.4f, entry=%.2f)",
+                     p['ns_symbol'], sl_distance, atr_dist, entry)
 
         init_sl = (entry - sl_distance
                    if p['direction'] == 'LONG'
